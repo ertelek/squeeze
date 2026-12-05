@@ -8,6 +8,7 @@ import '../models/trash_item.dart';
 import '../services/compression_manager.dart';
 import '../services/storage.dart';
 import '../services/storage_space_helper.dart';
+import 'cloud_storage_screen.dart';
 
 class StatusTab extends StatefulWidget {
   const StatusTab({super.key});
@@ -21,6 +22,7 @@ class StatusTabState extends State<StatusTab> {
   final _mgr = CompressionManager();
   Map<String, FolderJob> _jobs = {};
   bool _showPct = true;
+  String? _cloudMessage;
 
   int _oldCount = 0;
   int _oldOriginalBytes = 0;
@@ -69,6 +71,7 @@ class StatusTabState extends State<StatusTab> {
     final opts = await _storage.loadOptions();
     final keepOriginal = (opts['keepOriginal'] ?? false) as bool;
     _showPct = !keepOriginal;
+    _cloudMessage = opts['cloudMessage'] as String?;
 
     await _loadOldFilesStats();
   }
@@ -239,6 +242,18 @@ class StatusTabState extends State<StatusTab> {
                   subtitle: const Text('Squeeze will resume automatically.'),
                 ),
               ),
+            if (_mgr.isCloudRun)
+              Card(child: ListTile(
+                leading: const Icon(Icons.cloud_outlined),
+                title: const Text('Cloud storage'),
+                subtitle: Text(_mgr.currentVideo ??
+                    ((_cloudMessage?.isNotEmpty ?? false) ? _cloudMessage! :
+                      _mgr.isPaused ? 'Paused' : _mgr.isRunning ? 'Preparing videos…' : 'Review compressed copies')),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push<void>(MaterialPageRoute(
+                  builder: (_) => const CloudStorageScreen(),
+                )),
+              )),
             _buildStorageBanner(context),
             _buildOldFilesBanner(context),
             ..._jobs.values.map((job) {

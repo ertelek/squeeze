@@ -108,7 +108,7 @@ class CloudCompressionWorker {
         _checkCancelled();
         folders.addAll((await provider.childFolders(folder)).map((f) => f.id));
       }
-      _message = null;
+      _message = '$_completed copies saved · $_skipped skipped';
     } on CloudAuthorizationRequired {
       failed = true;
       _message = 'Reconnect Google Drive to continue';
@@ -272,18 +272,20 @@ class CloudCompressionWorker {
         break;
       }
       await repository.saveCheckpoint(job.checkpoint(VideoJobStage.validating));
-      if (!await _processor.validateOutput(input, output!)) {
-        await _processor.discardTemp(output);
+      final compressed = output;
+      if (compressed == null) throw const CloudTransferException('No encoded output');
+      if (!await _processor.validateOutput(input, compressed)) {
+        await _processor.discardTemp(compressed);
         await repository.saveCheckpoint(job.checkpoint(VideoJobStage.skipped));
         _skipped++;
         return;
       }
       _checkCancelled();
-      final bytes = await output.length();
-      final digest = await FileIntegrity.digest(output);
+      final bytes = await compressed.length();
+      final digest = await FileIntegrity.digest(compressed);
       final outputId = savedId ?? await provider.reserveOutputId();
       // Persist output identity and integrity before issuing the upload.
-      await _upload(provider, repository, source, job, output, outputId, bytes, digest);
+      await _upload(provider, repository, source, job, compressed, outputId, bytes, digest);
       _completed++;
     } finally {
       await _processor.discardTemp(input);
