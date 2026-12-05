@@ -63,6 +63,7 @@ class StatusTabState extends State<StatusTab> {
   }
 
   Future<void> refreshJobs() async {
+    await _mgr.syncServiceState();
     _jobs = await _storage.loadJobs();
 
     final opts = await _storage.loadOptions();

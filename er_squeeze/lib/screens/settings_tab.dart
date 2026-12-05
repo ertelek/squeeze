@@ -44,9 +44,10 @@ class _SettingsTabState extends State<SettingsTab> {
   bool get _hasOldFiles => _oldCount > 0;
 
   bool _isInitialLoading = true;
+  Timer? _workerStatusTimer;
 
   bool get _shouldDisableStart {
-    if (_manager.isRunning) return false;
+    if (_manager.isRunning || _manager.isPaused) return false;
     if (_hasOldFiles) return true;
     if (_selectedAlbumIds.isEmpty) return true;
     if (_keepOriginal && _suffixCtl.text.trim().isEmpty) return true;
@@ -62,10 +63,15 @@ class _SettingsTabState extends State<SettingsTab> {
   void initState() {
     super.initState();
     _runInitialLoad();
+    _workerStatusTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      await _manager.syncServiceState();
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
+    _workerStatusTimer?.cancel();
     _suffixCtl.dispose();
     super.dispose();
   }
@@ -74,6 +80,7 @@ class _SettingsTabState extends State<SettingsTab> {
     if (mounted) setState(() => _isInitialLoading = true);
 
     try {
+      await _manager.syncServiceState();
       await _loadAlbumsForSelection();
       await _loadPersistedState();
       await _loadOldFilesStats();
@@ -382,7 +389,7 @@ class _SettingsTabState extends State<SettingsTab> {
       _selectedAlbumIds.clear();
       _jobs.clear();
       await _storage.saveJobs({});
-      await _storage.saveOptions(selectedFolders: []);
+      await _storage.saveOptions(selectedFolders: [], manualPause: false);
       _albums = [];
       if (mounted) setState(() {});
 

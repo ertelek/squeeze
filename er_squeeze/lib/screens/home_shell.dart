@@ -35,6 +35,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _autoResumeIfNeeded() async {
+    await _mgr.syncServiceState();
     final jobs = await _storage.loadJobs();
     final anyInProgress =
         jobs.values.any((j) => j.status == JobStatus.inProgress);

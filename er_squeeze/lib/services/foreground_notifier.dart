@@ -22,7 +22,9 @@ class ForegroundNotifier {
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
         // ✅ required in recent versions
-        eventAction: ForegroundTaskEventAction.nothing(),
+        eventAction: ForegroundTaskEventAction.repeat(2000),
+        allowAutoRestart: false,
+        stopWithTask: false,
         autoRunOnBoot: false,
         autoRunOnMyPackageReplaced: false,
         allowWakeLock: true,
@@ -32,20 +34,29 @@ class ForegroundNotifier {
   }
 
   static Future<void> start(
-      {required String title, required String text}) async {
-    if (!Platform.isAndroid && !Platform.isIOS) return;
-    await FlutterForegroundTask.startService(
+      {required String title, required String text,
+       required Function callback}) async {
+    if (!Platform.isAndroid) return;
+    final result = await FlutterForegroundTask.startService(
       notificationTitle: title,
       notificationText: text,
+      callback: callback,
     );
+    if (result is! ServiceRequestSuccess) {
+      throw StateError('Foreground service could not start');
+    }
   }
 
   static Future<void> update({String? title, String? text}) async {
     if (!Platform.isAndroid && !Platform.isIOS) return;
-    await FlutterForegroundTask.updateService(
-      notificationTitle: title,
-      notificationText: text,
-    );
+    try {
+      await FlutterForegroundTask.updateService(
+        notificationTitle: title,
+        notificationText: text,
+      );
+    } catch (_) {
+      // Notifications are best effort; they must not interrupt a file commit.
+    }
   }
 
   static Future<void> stop() async {
