@@ -187,7 +187,36 @@ class GoogleDriveProvider implements CloudStorageProvider {
   static void _require(DriveResponse response) {
     if (response.status >= 200 && response.status < 300) return;
     if (response.status == 401) throw const CloudAuthorizationRequired();
+    // Never expose arbitrary API response bodies to the UI.
+    final reason = errorReason(response);
+    if (reason == 'storageQuotaExceeded') {
+      throw CloudTransferException(
+        'Your Google storage is full. Free some space before saving compressed copies, then resume.',
+        status: response.status,
+      );
+    }
+    if (response.status == 429 || reason == 'rateLimitExceeded' ||
+        reason == 'userRateLimitExceeded' || reason == 'downloadQuotaExceeded') {
+      throw CloudTransferException(
+        'Google Drive has temporarily limited transfers. Try resuming later.',
+        status: response.status,
+      );
+    }
     throw CloudTransferException('Google Drive request failed (${response.status})', status: response.status);
+  }
+
+  static String? errorReason(DriveResponse response) {
+    try {
+      final error = response.json['error'];
+      if (error is Map && error['errors'] is List) {
+        for (final entry in error['errors'] as List) {
+          if (entry is Map && entry['reason'] is String) return entry['reason'] as String;
+        }
+      }
+    } catch (_) {
+      // A proxy or network failure may return a non-JSON response.
+    }
+    return null;
   }
 
   CloudVideo? _parse(Map<String, dynamic> data) {
@@ -217,10 +246,11 @@ class GoogleDriveProvider implements CloudStorageProvider {
   @override
   Future<CloudVideo?> selectedVideo(String id) async {
     final metadata = await _metadata(id);
-    if (metadata == null || metadata['ownedByMe'] != true ||
+    if (metadata == null || metadata['id'] != id || metadata['ownedByMe'] != true ||
         (metadata['capabilities'] as Map?)?['canDownload'] != true) return null;
     final video = _parse(metadata);
-    return video == null || video.isSqueezed ? null : video;
+    return video == null || video.isSqueezed ||
+        (video.sha256 == null && video.md5 == null) ? null : video;
   }
 
   static Future<List<String>> pickVideos(CloudAccount account) async {
@@ -252,7 +282,7 @@ class GoogleDriveProvider implements CloudStorageProvider {
       }));
       _require(response);
       final data = response.json;
-      if (data['mimeType'] != 'application/vnd.google-apps.folder' ||
+      if (data['id'] != id || data['mimeType'] != 'application/vnd.google-apps.folder' ||
           data['trashed'] == true || data['ownedByMe'] != true ||
           (data['capabilities'] as Map?)?['canAddChildren'] != true) {
         throw const CloudTransferException('Choose a writable folder you own');
@@ -267,7 +297,9 @@ class GoogleDriveProvider implements CloudStorageProvider {
     final response = await _transport.request('GET', api('files/${Uri.encodeComponent(id)}', {'fields': _fields}));
     if (response.status == 404) return null;
     _require(response);
-    return response.json;
+    final data = response.json;
+    if (data['id'] != id) throw const CloudTransferException('Unexpected Drive file identity');
+    return data;
   }
 
   @override
@@ -281,10 +313,12 @@ class GoogleDriveProvider implements CloudStorageProvider {
     final response = await _transport.request('GET', api('about', {'fields': 'storageQuota(usage,limit)'}));
     _require(response);
     final quota = response.json['storageQuota'] as Map? ?? {};
-    return CloudQuota(
-      used: int.tryParse(quota['usage']?.toString() ?? '') ?? 0,
-      limit: int.tryParse(quota['limit']?.toString() ?? ''),
-    );
+    final usage = int.tryParse(quota['usage']?.toString() ?? '');
+    final limit = int.tryParse(quota['limit']?.toString() ?? '');
+    if (usage == null || usage < 0 || (limit != null && limit < 0)) {
+      throw const CloudTransferException('Google storage usage unavailable');
+    }
+    return CloudQuota(used: usage, limit: limit);
   }
 
   @override
@@ -345,6 +379,21 @@ class GoogleDriveProvider implements CloudStorageProvider {
     final current = await video(source.id);
     if (current?.revision != source.revision || current?.parentId != source.parentId) {
       throw const CloudTransferException('Original video changed');
+    }
+    if (cancelled()) throw const CloudCancelled();
+    // A folder selected earlier may have since been removed or shared.
+    if (outputFolderId != null) {
+      final folder = await _transport.request('GET', api('files/${Uri.encodeComponent(outputFolderId)}', {
+        'fields': 'id,mimeType,trashed,ownedByMe,capabilities(canAddChildren)',
+      }));
+      _require(folder);
+      final data = folder.json;
+      if (data['id'] != outputFolderId ||
+          data['mimeType'] != 'application/vnd.google-apps.folder' ||
+          data['trashed'] == true || data['ownedByMe'] != true ||
+          (data['capabilities'] as Map?)?['canAddChildren'] != true) {
+        throw const CloudTransferException('The selected destination folder is no longer writable');
+      }
     }
     if (cancelled()) throw const CloudCancelled();
     final response = await _transport.request('POST',

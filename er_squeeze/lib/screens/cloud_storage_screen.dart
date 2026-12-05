@@ -180,7 +180,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
         content: Text(
           'Selected videos you own will be compressed on your phone. '
           'Smaller verified copies will be saved in ${destination?.name ?? 'My Drive'}. '
-          'Originals are kept until you review and remove them. '
+          'Originals are kept. Copies need additional Google storage until you remove the originals and empty the relevant Drive trash items. '
           'Downloads and uploads may use mobile data.'
           '${quota?.limit == null ? '' : '\n\nDrive storage: ${_size(quota!.used)} used of ${_size(quota!.limit!)}.'}',
         ),
@@ -224,7 +224,9 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       body: _loading ? const Center(child: CircularProgressIndicator()) : ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Choose the videos you want to squeeze. Squeeze can access selected files and the copies it creates.'),
+          const Text('Running low on Google storage? Compress your Drive videos to make room for more emails, photos and files.'),
+          const SizedBox(height: 8),
+          const Text('Squeeze can access selected files and the copies it creates.'),
           const SizedBox(height: 12),
           if (_busy) const LinearProgressIndicator(),
           if (_error != null) Padding(
@@ -235,6 +237,12 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
             const ListTile(leading: Icon(Icons.hourglass_top), title: Text('Compression is running'), subtitle: Text('Pause or finish it before changing accounts.')),
           if (_selection != null && (_message?.isNotEmpty ?? false))
             ListTile(leading: const Icon(Icons.info_outline), title: Text(_message!)),
+          if (_jobs.any((j) => j.stage == VideoJobStage.completed))
+            const Card(child: ListTile(
+              leading: Icon(Icons.info_outline),
+              title: Text('Make the space available'),
+              subtitle: Text('Open and check your compressed copies first. To reclaim Google storage, remove only the originals you no longer need in Drive and permanently delete those items from Drive trash. Squeeze does not delete cloud originals.'),
+            )),
           for (final account in _accounts) ...[
             Card(
               child: Column(
@@ -275,7 +283,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
             ..._jobs.where((j) => j.key.source == account.source && j.stage == VideoJobStage.completed && j.remoteOutputId != null).map(
               (job) => ListTile(
                 title: Text(job.name),
-                subtitle: Text('${_size(job.originalBytes)} → ${_size(job.compressedBytes ?? 0)} · Copy saved'),
+                subtitle: Text('${_size(job.originalBytes)} → ${_size(job.compressedBytes ?? 0)} · Copy saved; original kept'),
                 onTap: () => _openFile(job.remoteOutputId!, account),
                 trailing: PopupMenuButton<String>(
                   onSelected: (value) => _openFile(value == 'copy' ? job.remoteOutputId! : job.key.videoId, account),

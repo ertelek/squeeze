@@ -34,6 +34,7 @@ class CloudCompressionWorker {
   CloudStorageProvider? _provider;
   int _completed = 0;
   int _skipped = 0;
+  int _failed = 0;
 
   void reportState() {
     FlutterForegroundTask.sendDataToMain({
@@ -43,6 +44,7 @@ class CloudCompressionWorker {
       'currentVideo': _current,
       'completed': _completed,
       'skipped': _skipped,
+      'failed': _failed,
     });
   }
 
@@ -108,7 +110,8 @@ class CloudCompressionWorker {
         await _process(provider, repository, video, scratch, selection.outputFolder?.id);
       }
       _current = null;
-      _message = '$_completed copies saved · $_skipped skipped';
+      _message = '$_completed copies verified · $_skipped skipped'
+          '${_failed == 0 ? '' : ' · $_failed failed'}';
     } on CloudAuthorizationRequired {
       failed = true;
       _message = 'Reconnect $_providerName to continue';
@@ -194,14 +197,15 @@ class CloudCompressionWorker {
         _skipped++;
         return;
       }
+      // Check for an existing unverified output before reissuing any upload,
+      // including when a previously staged file is still available.
+      if (await provider.video(savedId) != null) {
+        throw const CloudTransferException('An existing compressed copy needs review');
+      }
       if (output != null && await FileIntegrity.matches(output, savedBytes, savedDigest)) {
         await _upload(provider, repository, source, job, output, savedId, savedBytes, savedDigest, outputFolderId);
         _completed++;
         return;
-      }
-      // An existing ID with unverifiable content must not be overwritten.
-      if (await provider.video(savedId) != null) {
-        throw const CloudTransferException('An existing compressed copy needs review');
       }
     }
     if (job.stage == VideoJobStage.skipped) {
@@ -266,7 +270,7 @@ class CloudCompressionWorker {
         if (rc == null || !rc.isValueSuccess()) {
           await _processor.discardTemp(handle.tempFile);
           await repository.saveCheckpoint(job.checkpoint(VideoJobStage.failed));
-          _skipped++;
+          _failed++;
           return;
         }
         output = handle.tempFile;

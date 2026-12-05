@@ -59,7 +59,7 @@ void main() {
     final transport = FakeTransport([
       ok({'id': 'selected', 'name': 'First.mp4', 'mimeType': 'video/mp4',
         'version': '1', 'size': '100', 'parents': ['folder'],
-        'ownedByMe': true, 'capabilities': {'canDownload': true}}),
+        'ownedByMe': true, 'sha256Checksum': 'digest', 'capabilities': {'canDownload': true}}),
       ok({'id': 'other', 'name': 'Other.mp4', 'mimeType': 'video/mp4',
         'version': '1', 'size': '100', 'parents': ['folder'],
         'ownedByMe': false, 'capabilities': {'canDownload': true}}),
@@ -106,6 +106,9 @@ void main() {
       final transport = FakeTransport([
         ok({'id': 'source', 'name': 'Video.mp4', 'mimeType': 'video/mp4',
           'version': '1', 'size': '100', 'parents': ['unshared-parent']}),
+        if (destination != null)
+          ok({'id': destination, 'mimeType': 'application/vnd.google-apps.folder',
+            'ownedByMe': true, 'capabilities': {'canAddChildren': true}}),
         const DriveResponse(200, {'location': 'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'}, ''),
         ok({'id': 'copy'}),
       ]);
@@ -122,12 +125,42 @@ void main() {
       );
       await provider.uploadCopy(source: source, outputId: 'copy', file: file,
         cancelled: () => false, outputFolderId: destination);
-      final metadata = jsonDecode(utf8.decode(transport.bodies[1]!)) as Map;
+      final metadata = jsonDecode(utf8.decode(transport.bodies[destination == null ? 1 : 2]!)) as Map;
       expect(metadata['parents'], destination == null ? null : [destination]);
       expect(metadata['id'], 'copy');
-      expect(transport.methods, ['GET', 'POST', 'PUT']);
+      expect(transport.methods, ['GET', if (destination != null) 'GET', 'POST', 'PUT']);
     });
   }
+
+  test('full quota returns an actionable error without deleting originals', () async {
+    final transport = FakeTransport([
+      ok({'id': 'source', 'name': 'Video.mp4', 'mimeType': 'video/mp4',
+        'version': '1', 'size': '100', 'parents': ['folder']}),
+      DriveResponse(403, const {}, jsonEncode({'error': {'errors': [
+        {'reason': 'storageQuotaExceeded'},
+      ]}})),
+    ]);
+    addTearDown(transport.close);
+    final provider = GoogleDriveProvider(account, transport);
+    final directory = await Directory.systemTemp.createTemp('drive_quota');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/video.mp4');
+    await file.writeAsBytes([1, 2, 3]);
+    final source = CloudVideo(source: account.source, id: 'source',
+      name: 'Video.mp4', createdAt: DateTime.utc(2026), originalBytes: 100,
+      revision: '1', parentId: 'folder', mimeType: 'video/mp4');
+    await expectLater(provider.uploadCopy(source: source, outputId: 'copy',
+      file: file, cancelled: () => false),
+      throwsA(isA<CloudTransferException>().having((e) => e.message, 'message', contains('Google storage is full'))));
+    expect(transport.methods, ['GET', 'POST']);
+  });
+
+  test('missing quota usage does not imply zero usage', () async {
+    final transport = FakeTransport([ok({'storageQuota': {'limit': '100'}})]);
+    addTearDown(transport.close);
+    await expectLater(GoogleDriveProvider(account, transport).quota(),
+      throwsA(isA<CloudTransferException>()));
+  });
 
   test('verification rejects a wrong checksum or missing output marker', () async {
     final transport = FakeTransport([
