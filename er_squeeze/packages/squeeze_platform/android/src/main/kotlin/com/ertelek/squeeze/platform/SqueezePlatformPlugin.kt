@@ -1,0 +1,111 @@
+package com.ertelek.squeeze.platform
+
+import android.app.ActivityManager
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.health.SystemHealthManager
+import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.Executors
+
+/** Application-context channels usable by either Flutter engine. */
+class SqueezePlatformPlugin : FlutterPlugin {
+    private val channels = mutableListOf<MethodChannel>()
+    private val main = Handler(Looper.getMainLooper())
+    private var executor = Executors.newSingleThreadExecutor()
+
+    override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        if (executor.isShutdown) executor = Executors.newSingleThreadExecutor()
+        val context = binding.applicationContext
+        val messenger = binding.binaryMessenger
+
+        channels += MethodChannel(messenger, "er_squeeze/device_resources").apply {
+            setMethodCallHandler { call, result ->
+                if (call.method != "sample") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                executor.execute {
+                    try {
+                        val data = sample(context)
+                        main.post { result.success(data) }
+                    } catch (e: Exception) {
+                        main.post { result.error("ERR_RESOURCES", e.message, null) }
+                    }
+                }
+            }
+        }
+        channels += MethodChannel(messenger, "er_squeeze/storage_space").apply {
+            setMethodCallHandler { call, result ->
+                if (call.method != "getFreeBytes") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    @Suppress("DEPRECATION")
+                    val dir = Environment.getExternalStorageDirectory()
+                    result.success(StatFs(dir.absolutePath).availableBytes)
+                } catch (e: Exception) {
+                    result.error("ERR_STORAGE", e.message, null)
+                }
+            }
+        }
+        channels += MethodChannel(messenger, "er_squeeze/media_scanner").apply {
+            setMethodCallHandler { call, result ->
+                if (call.method != "scanFile") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val path = call.argument<String>("path")
+                if (path.isNullOrBlank()) {
+                    result.error("bad_args", "Missing path", null)
+                } else {
+                    try {
+                        MediaScannerConnection.scanFile(context, arrayOf(path), null, null)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("scan_failed", e.message, null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sample(context: Context): Map<String, Any?> {
+        val activity = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo()
+        activity.getMemoryInfo(memory)
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else null
+        val cpu = if (Build.VERSION.SDK_INT >= 36) {
+            try {
+                context.getSystemService(SystemHealthManager::class.java)
+                    ?.getCpuHeadroom(null)
+                    ?.takeIf { it.isFinite() && it >= 0f && it <= 100f }
+                    ?.toDouble()
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        return mapOf(
+            "availableMemory" to memory.availMem,
+            "memoryThreshold" to memory.threshold,
+            "lowMemory" to memory.lowMemory,
+            "thermalStatus" to thermal,
+            "cpuHeadroom" to cpu,
+            "availableStorage" to StatFs(context.filesDir.absolutePath).availableBytes
+        )
+    }
+
+    override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        channels.forEach { it.setMethodCallHandler(null) }
+        channels.clear()
+        executor.shutdownNow()
+    }
+}

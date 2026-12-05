@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/services.dart';
+import 'package:squeeze_platform/squeeze_platform.dart';
 
 class ResourceSample {
   const ResourceSample({
@@ -133,7 +134,7 @@ class ResourceGuard {
 }
 
 class DeviceResourceMonitor {
-  static const _channel = MethodChannel('er_squeeze/device_resources');
+  static const _channel = SqueezePlatform.resources;
 
   Future<ResourceSample> sample() async {
     if (!Platform.isAndroid) return const ResourceSample();
