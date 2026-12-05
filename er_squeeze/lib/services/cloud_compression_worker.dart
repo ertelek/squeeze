@@ -108,6 +108,7 @@ class CloudCompressionWorker {
         _checkCancelled();
         folders.addAll((await provider.childFolders(folder)).map((f) => f.id));
       }
+      _current = null;
       _message = '$_completed copies saved · $_skipped skipped';
     } on CloudAuthorizationRequired {
       failed = true;
@@ -280,10 +281,19 @@ class CloudCompressionWorker {
         _skipped++;
         return;
       }
-      _checkCancelled();
+      if (_cancelled) {
+        await _processor.discardTemp(compressed);
+        throw const CloudCancelled();
+      }
       final bytes = await compressed.length();
       final digest = await FileIntegrity.digest(compressed);
-      final outputId = savedId ?? await provider.reserveOutputId();
+      String outputId;
+      try {
+        outputId = savedId ?? await provider.reserveOutputId();
+      } catch (_) {
+        await _processor.discardTemp(compressed);
+        rethrow;
+      }
       // Persist output identity and integrity before issuing the upload.
       await _upload(provider, repository, source, job, compressed, outputId, bytes, digest);
       _completed++;

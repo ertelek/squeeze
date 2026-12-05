@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -9,6 +12,7 @@ import '../providers/cloud_storage_provider.dart';
 import '../providers/google_drive_provider.dart';
 import '../providers/storage_provider.dart';
 import '../services/compression_manager.dart';
+import '../services/google_drive_auth.dart';
 import '../services/storage.dart';
 import '../services/video_job_repository.dart';
 
@@ -106,7 +110,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Disconnect this account?'),
-        content: const Text('Your Drive files stay as they are. You can also remove Squeeze access in your Google Account settings.'),
+        content: const Text('Your Drive files stay as they are. Squeeze will remove its access and local processing history for this account.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Disconnect')),
@@ -114,6 +118,19 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       ),
     );
     if (approved != true) return;
+    await GoogleDriveAuth().revoke(account.email);
+    final repository = await VideoJobRepository.open();
+    final support = await getApplicationSupportDirectory();
+    final staging = p.join(support.path, 'squeeze_encode_tmp');
+    for (final job in await repository.load()) {
+      final path = job.stagedOutputPath;
+      if (job.key.source == account.source && path != null &&
+          p.isWithin(staging, p.normalize(path))) {
+        final file = File(path);
+        if (await file.exists()) await file.delete();
+      }
+    }
+    await repository.removeSource(account.source);
     final active = _selection?.account.source == account.source;
     await _storage.saveOptions(
       cloudAccounts: _accounts.where((a) => a.source != account.source).map((a) => a.toMap()).toList(),

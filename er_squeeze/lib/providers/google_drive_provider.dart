@@ -21,12 +21,26 @@ class DriveResponse {
 
 /// Only Google API hosts receive bearer tokens. Redirects are disabled.
 class DriveTransport {
-  DriveTransport(this.token, {HttpClient? client})
+  DriveTransport(this._token, {HttpClient? client})
       : _client = client ?? HttpClient() {
     _client.connectionTimeout = const Duration(seconds: 20);
   }
 
-  final String token;
+  String _token;
+  Future<String> Function(String expired)? renew;
+  Future<String>? _renewing;
+
+  Future<void> _refreshToken(String expired) async {
+    if (_token != expired) return;
+    final refresh = renew;
+    if (refresh == null) throw const CloudAuthorizationRequired();
+    final future = _renewing ??= refresh(expired);
+    try {
+      _token = await future;
+    } finally {
+      if (identical(_renewing, future)) _renewing = null;
+    }
+  }
   final HttpClient _client;
   static const timeout = Duration(seconds: 45);
 
@@ -34,7 +48,7 @@ class DriveTransport {
       uri.scheme == 'https' && uri.host == 'www.googleapis.com' &&
       uri.userInfo.isEmpty && uri.port == 443;
 
-  Future<HttpClientRequest> _open(String method, Uri uri) async {
+  Future<HttpClientRequest> _open(String method, Uri uri, String token) async {
     if (!trusted(uri)) throw const CloudTransferException('Untrusted Drive endpoint');
     final request = await _client.openUrl(method, uri).timeout(timeout);
     request.followRedirects = false;
@@ -45,8 +59,10 @@ class DriveTransport {
   Future<DriveResponse> request(String method, Uri uri, {
     Map<String, String> headers = const {},
     List<int>? body,
+    bool retryAuth = true,
   }) async {
-    final request = await _open(method, uri);
+    final token = _token;
+    final request = await _open(method, uri, token);
     headers.forEach((key, value) => request.headers.set(key, value));
     if (body != null) {
       request.contentLength = body.length;
@@ -58,16 +74,31 @@ class DriveTransport {
     final responseHeaders = <String, String>{};
     response.headers.forEach((key, values) => responseHeaders[key] = values.join(','));
     final text = await utf8.decoder.bind(response.timeout(timeout)).join();
-    if (response.statusCode == 401) throw const CloudAuthorizationRequired();
+    if (response.statusCode == 401) {
+      if (!retryAuth) throw const CloudAuthorizationRequired();
+      await _refreshToken(token);
+      return requestAgain(method, uri, headers, body);
+    }
     return DriveResponse(response.statusCode, responseHeaders, text);
   }
 
-  Future<void> download(Uri uri, File file, int expected, IsCancelled cancelled) async {
-    final request = await _open('GET', uri);
+  Future<DriveResponse> requestAgain(String method, Uri uri,
+      Map<String, String> headers, List<int>? body) =>
+      request(method, uri, headers: headers, body: body, retryAuth: false);
+
+  Future<void> download(Uri uri, File file, int expected, IsCancelled cancelled,
+      {bool retryAuth = true}) async {
+    final token = _token;
+    final request = await _open('GET', uri, token);
     final response = await request.close().timeout(timeout);
     if (response.statusCode != 200) {
       await response.drain<void>().timeout(timeout);
-      if (response.statusCode == 401) throw const CloudAuthorizationRequired();
+      if (response.statusCode == 401) {
+        if (!retryAuth) throw const CloudAuthorizationRequired();
+        await _refreshToken(token);
+        if (cancelled()) throw const CloudCancelled();
+        return download(uri, file, expected, cancelled, retryAuth: false);
+      }
       throw CloudTransferException('Could not download video', status: response.statusCode);
     }
     final sink = file.openWrite();
@@ -132,6 +163,24 @@ class GoogleDriveProvider implements CloudStorageProvider {
       if (account != null && identity.source != account.source) {
         throw const CloudAuthorizationRequired();
       }
+      transport.renew = (expired) async {
+        try {
+          final auth = GoogleDriveAuth();
+          await auth.clearToken(expired);
+          final renewed = await auth.authorize(email: identity.email);
+          final check = DriveTransport(renewed);
+          try {
+            if ((await identify(check)).source != identity.source) {
+              throw const CloudAuthorizationRequired();
+            }
+            return renewed;
+          } finally {
+            check.close();
+          }
+        } catch (_) {
+          throw const CloudAuthorizationRequired();
+        }
+      };
       return GoogleDriveProvider(identity, transport);
     } catch (_) {
       transport.close();

@@ -53,6 +53,7 @@ class CompressionManager {
     if (!Platform.isAndroid || _starting != null || _stopping) return;
     _running = await FlutterForegroundTask.isRunningService;
     if (_running) {
+      _cloud = (await _storage.loadOptions())['cloudSelection'] is Map;
       FlutterForegroundTask.sendDataToTask('status');
     } else {
       final options = await _storage.loadOptions();
@@ -182,7 +183,7 @@ class CompressionManager {
     _stopping = true;
     try {
       await _waitForStop('stop', timeout);
-      await _storage.saveOptions(manualPause: false, runRequested: false, clearCloudSelection: true);
+      await _storage.saveOptions(manualPause: !_cloud, runRequested: false, clearCloudSelection: true);
       _paused = false;
       _cloud = false;
     } finally {

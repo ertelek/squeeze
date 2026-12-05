@@ -41,8 +41,8 @@ class ForegroundNotifier {
       notificationTitle: title,
       notificationText: text,
       callback: callback,
-      serviceTypes: [ForegroundServiceType.mediaProcessing,
-        if (cloud) ForegroundServiceType.dataSync],
+      serviceTypes: [ForegroundServiceTypes.mediaProcessing,
+        if (cloud) ForegroundServiceTypes.dataSync],
     );
     if (result is! ServiceRequestSuccess) {
       throw StateError('Foreground service could not start');

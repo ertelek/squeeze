@@ -7,6 +7,8 @@ import android.content.Intent
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.Scope
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.BinaryMessenger
@@ -26,6 +28,32 @@ internal class GoogleDriveAuthorization(
 
     init {
         channel.setMethodCallHandler { call, result ->
+            if (call.method == "clearToken") {
+                val token = call.argument<String>("token")
+                if (token.isNullOrBlank()) {
+                    result.error("reconnect", "Missing token", null)
+                } else {
+                    Identity.getAuthorizationClient(context)
+                        .clearToken(ClearTokenRequest.Builder().setToken(token).build())
+                        .addOnSuccessListener { result.success(null) }
+                        .addOnFailureListener { result.error("reconnect", "Could not renew authorization", null) }
+                }
+                return@setMethodCallHandler
+            }
+            if (call.method == "revoke") {
+                val email = call.argument<String>("email")
+                if (email.isNullOrBlank()) {
+                    result.error("reconnect", "Missing account", null)
+                } else {
+                    Identity.getAuthorizationClient(context)
+                        .revokeAccess(RevokeAccessRequest.builder()
+                            .setAccount(Account(email, "com.google"))
+                            .setScopes(listOf(Scope(driveScope))).build())
+                        .addOnSuccessListener { result.success(null) }
+                        .addOnFailureListener { result.error("reconnect", "Could not revoke access", null) }
+                }
+                return@setMethodCallHandler
+            }
             if (call.method != "authorize") {
                 result.notImplemented()
                 return@setMethodCallHandler
@@ -82,7 +110,7 @@ internal class GoogleDriveAuthorization(
     private fun finish(result: AuthorizationResult) {
         val token = result.accessToken
         if (token.isNullOrBlank() ||
-            result.grantedScopes.none { it.scopeUri == driveScope }) {
+            !result.grantedScopes.contains(driveScope)) {
             fail("reconnect", "Google Drive permission is required")
             return
         }
