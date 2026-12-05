@@ -80,4 +80,34 @@ void main() {
     await File('${file.path}.tmp').writeAsString('partial');
     expect((await VideoJobRepository(file).load()).single.key, job().key);
   });
+
+  test('staged replacement is distinct from verified completion', () async {
+    final initial = job();
+    await repository.enqueue(initial);
+    final encoding = initial.checkpoint(VideoJobStage.encoding, newAttempt: true);
+    await repository.saveCheckpoint(encoding);
+    final waiting = encoding.checkpoint(
+      VideoJobStage.awaitingReplacement,
+      compressedBytes: 40,
+      stagedOutputPath: 'private/video.mp4',
+      outputSha256: 'digest',
+    );
+    await repository.saveCheckpoint(waiting);
+    final recovered = await VideoJobRepository(file).find(initial.key);
+    expect(recovered!.stage, VideoJobStage.awaitingReplacement);
+    expect(recovered.attempts, 1);
+    expect(recovered.originalRemoved, isFalse);
+    expect(recovered.outputSha256, 'digest');
+    final complete = recovered.checkpoint(
+      VideoJobStage.completed,
+      compressedBytes: 40,
+      remoteOutputId: 'replacement',
+      outputSha256: 'digest',
+      originalRemoved: true,
+    );
+    await repository.saveCheckpoint(complete);
+    expect((await repository.find(initial.key))!.originalRemoved, isTrue);
+    expect((await repository.find(initial.key))!.stagedOutputPath, isNull);
+  });
+
 }

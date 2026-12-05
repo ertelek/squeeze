@@ -1,180 +1,168 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import '../models/folder_job.dart';
 import '../models/trash_item.dart';
 
-/// Simple JSON file storage to persist state across sessions.
+/// Serialized read-modify-write transactions for one owning isolate.
 class StorageService {
   static final StorageService _i = StorageService._();
   StorageService._();
   factory StorageService() => _i;
 
   File? _file;
+  Future<void> _tail = Future<void>.value();
+
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return result;
+  }
 
   Future<File> _ensureFile() async {
     if (_file != null) return _file!;
     final dir = await getApplicationSupportDirectory();
-    final f = File('${dir.path}/jobs_state.json');
-    if (!await f.exists()) {
-      await f.writeAsString(jsonEncode({
+    await dir.create(recursive: true);
+    final file = File('${dir.path}/jobs_state.json');
+    if (!await file.exists()) {
+      await _writeFile(file, {
         'jobs': <String, dynamic>{},
         'options': {
           'suffix': '',
           'keepOriginal': false,
           'selectedFolders': <String>[],
         },
-        // List of originals that have been compressed and are pending user action.
         'trash': <dynamic>[],
-      }));
+      });
     }
-    _file = f;
-    return f;
+    _file = file;
+    return file;
   }
 
-  Future<Map<String, dynamic>> readAll() async {
-    final f = await _ensureFile();
-    final s = await f.readAsString();
-    return jsonDecode(s) as Map<String, dynamic>;
+  Future<void> _writeFile(File file, Map<String, dynamic> data) async {
+    final temporary = File('${file.path}.tmp');
+    await temporary.writeAsString(jsonEncode(data), flush: true);
+    await temporary.rename(file.path);
   }
 
-  Future<void> writeAll(Map<String, dynamic> data) async {
-    final f = await _ensureFile();
-    await f.writeAsString(const JsonEncoder.withIndent(' ').convert(data));
-  }
+  Future<Map<String, dynamic>> _read() async =>
+      jsonDecode(await (await _ensureFile()).readAsString())
+          as Map<String, dynamic>;
+
+  Future<void> _mutate(void Function(Map<String, dynamic>) change) =>
+      _serialize(() async {
+        final data = await _read();
+        change(data);
+        await _writeFile(await _ensureFile(), data);
+      });
+
+  Future<Map<String, dynamic>> readAll() => _serialize(_read);
+
+  Future<void> writeAll(Map<String, dynamic> data) =>
+      _serialize(() async => _writeFile(await _ensureFile(), data));
 
   Future<Map<String, FolderJob>> loadJobs() async {
-    final m = await readAll();
-    final raw = (m['jobs'] ?? {}) as Map<String, dynamic>;
-    final out = <String, FolderJob>{};
-    for (final e in raw.entries) {
-      out[e.key] = FolderJob.fromMap(Map<String, dynamic>.from(e.value));
-    }
-    return out;
+    final data = await readAll();
+    final raw = (data['jobs'] ?? {}) as Map<String, dynamic>;
+    return {
+      for (final entry in raw.entries)
+        entry.key: FolderJob.fromMap(Map<String, dynamic>.from(entry.value)),
+    };
   }
 
-  Future<void> saveJobs(Map<String, FolderJob> jobs) async {
-    final m = await readAll();
-    m['jobs'] = {for (final e in jobs.entries) e.key: e.value.toMap()};
-    await writeAll(m);
-  }
+  Future<void> saveJobs(Map<String, FolderJob> jobs) => _mutate((data) {
+        data['jobs'] = {for (final e in jobs.entries) e.key: e.value.toMap()};
+      });
 
-  Future<Map<String, dynamic>> loadOptions() async {
-    final m = await readAll();
-    return Map<String, dynamic>.from(m['options'] ?? {});
-  }
+  Future<Map<String, dynamic>> loadOptions() async =>
+      Map<String, dynamic>.from((await readAll())['options'] ?? {});
 
   Future<void> saveOptions({
     String? suffix,
     bool? keepOriginal,
     List<String>? selectedFolders,
-  }) async {
-    final m = await readAll();
-    final o = Map<String, dynamic>.from(m['options'] ?? {});
-    if (suffix != null) o['suffix'] = suffix;
-    if (keepOriginal != null) o['keepOriginal'] = keepOriginal;
-    if (selectedFolders != null) o['selectedFolders'] = selectedFolders;
-    m['options'] = o;
-    await writeAll(m);
+    bool? manualPause,
+    bool? runRequested,
+  }) =>
+      _mutate((data) {
+        final options = Map<String, dynamic>.from(data['options'] ?? {});
+        if (suffix != null) options['suffix'] = suffix;
+        if (keepOriginal != null) options['keepOriginal'] = keepOriginal;
+        if (selectedFolders != null) options['selectedFolders'] = selectedFolders;
+        if (manualPause != null) options['manualPause'] = manualPause;
+        if (runRequested != null) options['runRequested'] = runRequested;
+        data['options'] = options;
+      });
+
+  List<TrashItem> _trash(Map<String, dynamic> data) =>
+      ((data['trash'] ?? const <dynamic>[]) as List)
+          .map((e) => TrashItem.fromMap(Map<String, dynamic>.from(e as Map)))
+          .toList();
+
+  void _setTrash(Map<String, dynamic> data, List<TrashItem> items) {
+    data['trash'] = items.map((item) => item.toMap()).toList();
   }
 
-  // ────────────────────────────────────────────────────────────────────────────
-  // "Old files" persistence (trash list)
-  // ────────────────────────────────────────────────────────────────────────────
+  Future<List<TrashItem>> loadTrash() async => _trash(await readAll());
 
-  Future<List<TrashItem>> loadTrash() async {
-    final m = await readAll();
-    final rawList = (m['trash'] ?? const <dynamic>[]) as List;
-    return rawList
-        .map((e) => TrashItem.fromMap(
-            Map<String, dynamic>.from(e as Map<String, dynamic>)))
-        .toList();
-  }
+  Future<void> saveTrash(List<TrashItem> items) =>
+      _mutate((data) => _setTrash(data, items));
 
-  Future<void> saveTrash(List<TrashItem> items) async {
-    final m = await readAll();
-    m['trash'] = items.map((e) => e.toMap()).toList();
-    await writeAll(m);
-  }
-
-  /// ✅ NEW: Load trash items and validate that the temp compressed file still exists.
-  ///
-  /// If the temp file is missing (e.g. app cache cleared / OS eviction),
-  /// we prune the entry so we don't block "Start" or tell the user to clear
-  /// old files when we can't finalize anything.
+  /// Keep recovery records even when their staged files cannot be read.
   Future<List<TrashItem>> loadTrashValidated({bool persist = true}) async {
     final items = await loadTrash();
-    if (items.isEmpty) return items;
-
-    final List<TrashItem> kept = [];
-    bool changed = false;
-
+    final kept = <TrashItem>[];
     for (final item in items) {
-      bool tempExists = false;
       try {
-        tempExists = await File(item.trashedPath).exists();
+        if (item.replacementAssetId != null ||
+            await File(item.trashedPath).length() == item.compressedBytes &&
+                item.compressedBytes > 0) {
+          kept.add(item);
+        }
       } catch (_) {
-        tempExists = false;
+        // Do not offer a missing staged file for deletion.
       }
-
-      if (!tempExists) {
-        changed = true;
-        continue;
-      }
-
-      kept.add(item);
     }
-
-    if (persist && changed) {
-      await saveTrash(kept);
-    }
-
     return kept;
   }
 
-  /// Add (or update) an entry representing an original that has been
-  /// successfully compressed and is pending deletion/finalization.
-  Future<void> addTrashItem(TrashItem item) async {
-    final items = await loadTrash();
+  Future<void> addTrashItem(TrashItem item) => _mutate((data) {
+        final items = _trash(data);
+        final index = items.indexWhere((e) =>
+            item.assetId.isNotEmpty && e.assetId.isNotEmpty
+                ? e.assetId == item.assetId
+                : e.originalPath == item.originalPath);
+        if (index >= 0) {
+          items[index] = item;
+        } else {
+          items.add(item);
+        }
+        _setTrash(data, items);
+      });
 
-    // De-duplicate by assetId if available, otherwise by originalPath.
-    final idx = items.indexWhere((e) {
-      if (item.assetId.isNotEmpty && e.assetId.isNotEmpty) {
-        return e.assetId == item.assetId;
-      }
-      return e.originalPath == item.originalPath;
-    });
+  Future<void> updateTrashItem(TrashItem item) => _mutate((data) {
+        final items = _trash(data);
+        final index = items.indexWhere((e) => e.trashedPath == item.trashedPath);
+        if (index < 0) throw StateError('Recovery record missing');
+        items[index] = item;
+        _setTrash(data, items);
+      });
 
-    if (idx >= 0) {
-      items[idx] = item;
-    } else {
-      items.add(item);
-    }
+  Future<void> removeTrashItem(TrashItem item) => _mutate((data) {
+        final items = _trash(data)
+          ..removeWhere((e) => e.trashedPath == item.trashedPath);
+        _setTrash(data, items);
+      });
 
-    await saveTrash(items);
-  }
+  Future<void> clearTrash() => saveTrash([]);
 
-  Future<void> clearTrash() async {
-    final m = await readAll();
-    m['trash'] = <dynamic>[];
-    await writeAll(m);
-  }
+  Future<bool> loadOnboardingSeen() async =>
+      ((await loadOptions())['onboardingSeen'] ?? false) as bool;
 
-  // ────────────────────────────────────────────────────────────────────────────
-  // Onboarding
-  // ────────────────────────────────────────────────────────────────────────────
-
-  Future<bool> loadOnboardingSeen() async {
-    final opts = await loadOptions();
-    return (opts['onboardingSeen'] ?? false) as bool;
-  }
-
-  Future<void> saveOnboardingSeen(bool seen) async {
-    await saveOptions(); // ensures file exists
-    final m = await readAll();
-    final o = Map<String, dynamic>.from(m['options'] ?? {});
-    o['onboardingSeen'] = seen;
-    m['options'] = o;
-    await writeAll(m);
-  }
+  Future<void> saveOnboardingSeen(bool seen) => _mutate((data) {
+        final options = Map<String, dynamic>.from(data['options'] ?? {});
+        options['onboardingSeen'] = seen;
+        data['options'] = options;
+      });
 }

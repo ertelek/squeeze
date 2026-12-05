@@ -22,6 +22,10 @@ class TrashItem {
   /// MediaStore / photo_manager asset id for the original.
   final String assetId;
 
+  final String? sourceSha256;
+  final String? outputSha256;
+  final String? replacementAssetId;
+
   const TrashItem({
     required this.originalPath,
     required this.trashedPath,
@@ -30,7 +34,23 @@ class TrashItem {
     required this.originalExt,
     required this.trashedAt,
     required this.assetId,
+    this.sourceSha256,
+    this.outputSha256,
+    this.replacementAssetId,
   });
+
+  TrashItem withReplacement(String id, String digest) => TrashItem(
+        originalPath: originalPath,
+        trashedPath: trashedPath,
+        bytes: bytes,
+        compressedBytes: compressedBytes,
+        originalExt: originalExt,
+        trashedAt: trashedAt,
+        assetId: assetId,
+        sourceSha256: sourceSha256,
+        outputSha256: digest,
+        replacementAssetId: id,
+      );
 
   Map<String, dynamic> toMap() => {
         'originalPath': originalPath,
@@ -40,6 +60,9 @@ class TrashItem {
         'originalExt': originalExt,
         'trashedAt': trashedAt.toIso8601String(),
         'assetId': assetId,
+        'sourceSha256': sourceSha256,
+        'outputSha256': outputSha256,
+        'replacementAssetId': replacementAssetId,
       };
 
   static TrashItem fromMap(Map<String, dynamic> m) => TrashItem(
@@ -51,5 +74,8 @@ class TrashItem {
         trashedAt: DateTime.tryParse(m['trashedAt'] ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0),
         assetId: (m['assetId'] ?? '') as String,
+        sourceSha256: m['sourceSha256'] as String?,
+        outputSha256: m['outputSha256'] as String?,
+        replacementAssetId: m['replacementAssetId'] as String?,
       );
 }

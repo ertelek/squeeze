@@ -51,6 +51,7 @@ enum VideoJobStage {
   downloading,
   encoding,
   validating,
+  awaitingReplacement,
   uploading,
   verifying,
   waiting,
@@ -69,6 +70,8 @@ class VideoJob {
     this.attempts = 0,
     this.stagedOutputPath,
     this.remoteOutputId,
+    this.outputSha256,
+    this.originalRemoved = false,
   }) {
     if (originalBytes < 0 ||
         (compressedBytes != null && compressedBytes! < 0) ||
@@ -87,6 +90,30 @@ class VideoJob {
   /// Private durable staging only, never the original's path.
   final String? stagedOutputPath;
   final String? remoteOutputId;
+  final String? outputSha256;
+  final bool originalRemoved;
+
+  VideoJob checkpoint(
+    VideoJobStage next, {
+    int? compressedBytes,
+    String? stagedOutputPath,
+    String? remoteOutputId,
+    String? outputSha256,
+    bool originalRemoved = false,
+    bool newAttempt = false,
+  }) =>
+      VideoJob(
+        key: key,
+        name: name,
+        originalBytes: originalBytes,
+        stage: next,
+        compressedBytes: compressedBytes,
+        attempts: attempts + (newAttempt ? 1 : 0),
+        stagedOutputPath: stagedOutputPath,
+        remoteOutputId: remoteOutputId,
+        outputSha256: outputSha256,
+        originalRemoved: originalRemoved,
+      );
 
   Map<String, dynamic> toMap() => {
         'key': key.toMap(),
@@ -97,6 +124,8 @@ class VideoJob {
         'attempts': attempts,
         'stagedOutputPath': stagedOutputPath,
         'remoteOutputId': remoteOutputId,
+        'outputSha256': outputSha256,
+        'originalRemoved': originalRemoved,
       };
 
   factory VideoJob.fromMap(Map<String, dynamic> map) => VideoJob(
@@ -110,5 +139,7 @@ class VideoJob {
         attempts: map['attempts'] as int,
         stagedOutputPath: map['stagedOutputPath'] as String?,
         remoteOutputId: map['remoteOutputId'] as String?,
+        outputSha256: map['outputSha256'] as String?,
+        originalRemoved: map['originalRemoved'] == true,
       );
 }

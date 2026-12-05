@@ -1,78 +1,86 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:fluttertoast/fluttertoast.dart';
-import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:photo_manager/photo_manager.dart';
 
-import '../models/folder_job.dart';
-import '../models/job_status.dart';
-import '../models/trash_item.dart';
-import '../providers/local_storage_provider.dart';
-import '../providers/storage_provider.dart';
-import '../services/foreground_notifier.dart';
-import '../services/storage.dart';
-import '../services/video_processor.dart';
-import 'storage_space_helper.dart';
+import 'compression_task.dart';
+import 'foreground_notifier.dart';
+import 'local_replacement_service.dart';
+import 'storage.dart';
 
-/// Coordinates scanning video albums via MediaStore (photo_manager),
-/// re-encoding videos, progress accounting, and foreground notifications.
+/// UI-side controller. Only the service worker writes processing checkpoints.
+/// Permission prompts and original-removal confirmations stay in the UI.
 class CompressionManager {
   static final CompressionManager _instance = CompressionManager._();
-  CompressionManager._();
   factory CompressionManager() => _instance;
 
+  CompressionManager._() {
+    FlutterForegroundTask.addTaskDataCallback(_onTaskData);
+  }
+
   final StorageService _storage = StorageService();
-  final StorageProvider _provider = LocalStorageProvider();
+  bool _running = false;
+  bool _paused = false;
+  bool _stopping = false;
+  bool _clearing = false;
+  Future<void>? _starting;
+  String? _waitingReason;
 
-  // ✅ MediaScanner channel (Android only)
-  static const MethodChannel _mediaScannerChannel =
-      MethodChannel('er_squeeze/media_scanner');
+  bool get isRunning => _running || _starting != null || _stopping || _clearing;
+  bool get isPaused => _paused;
+  String? get waitingReason => _waitingReason;
 
-  bool _isRunningFlag = false;
-  bool _isPausedFlag = false;
-  int? _activeFfmpegSessionId;
-  Completer<void>? _stopBarrier;
+  void restorePaused() => _paused = true;
 
-  // ✅ Track current encode so pause/stop can clean up correctly.
-  File? _activeTempFile;
-  String? _activeAssetId; // informational + debugging (and future use)
+  void _onTaskData(Object data) {
+    if (data is! Map) return;
+    if (!_stopping) _paused = data['paused'] == true;
+    _waitingReason = data['waitingReason'] as String?;
+  }
 
-  bool get isRunning => _isRunningFlag;
-  bool get isPaused => _isPausedFlag;
-
-  bool _isLastAssetInJob(FolderJob job, String assetId) {
-    for (final entry in job.fileIndex.entries) {
-      if (!entry.value.compressed && entry.key != assetId) {
-        return false;
-      }
+  Future<void> syncServiceState() async {
+    if (!Platform.isAndroid || _starting != null || _stopping) return;
+    _running = await FlutterForegroundTask.isRunningService;
+    if (_running) {
+      FlutterForegroundTask.sendDataToTask('status');
+    } else {
+      _paused = (await _storage.loadOptions())['manualPause'] == true;
+      _waitingReason = null;
     }
-    return true;
   }
 
   Future<void> start() async {
-    if (_isRunningFlag) return;
+    if (_starting != null || _stopping || _clearing) return;
+    final future = _start();
+    _starting = future;
+    try {
+      await future;
+    } catch (_) {
+      // Do not write to the journal if the service actually started.
+      if (Platform.isAndroid && !await FlutterForegroundTask.isRunningService) {
+        await _storage.saveOptions(manualPause: true, runRequested: false);
+        _paused = true;
+      }
+      _toast('Could not start compression. Please try again.');
+    } finally {
+      _starting = null;
+    }
+  }
 
-    _isRunningFlag = true;
-    _isPausedFlag = false;
-    _stopBarrier = Completer<void>();
-    _log('Compression START');
-
-    await ForegroundNotifier.init();
-    if (Platform.isAndroid) {
-      await Permission.notification.request();
+  Future<void> _start() async {
+    if (!Platform.isAndroid) {
+      _toast('Background compression is available on Android.');
+      return;
+    }
+    if (await FlutterForegroundTask.isRunningService) {
+      _running = true;
+      return;
     }
 
-    await ForegroundNotifier.start(
-      title: 'Setting things up',
-      text: 'Preparing to squeeze…',
-    );
-
-    // Ensure media permission (MediaStore / Photos).
-    final ps = await PhotoManager.requestPermissionExtend(
+    final permission = await PhotoManager.requestPermissionExtend(
       requestOption: const PermissionRequestOption(
         iosAccessLevel: IosAccessLevel.readWrite,
         androidPermission: AndroidPermission(
@@ -81,619 +89,109 @@ class CompressionManager {
         ),
       ),
     );
-
-    // ✅ If LIMITED access, do not start.
-    if (ps == PermissionState.limited) {
-      _toast(
-        'Please grant full media access in Settings to start compression.',
-      );
-      await _finish();
+    if (permission == PermissionState.limited ||
+        !(permission.isAuth || permission.hasAccess)) {
+      _toast('Please allow full video access to start compression.');
       return;
     }
-
-    if (!(ps.isAuth || ps.hasAccess)) {
-      _toast('Permission to access videos was denied.');
-      await _finish();
-      return;
-    }
-
-    final jobs = await _storage.loadJobs();
-    final options = await _storage.loadOptions();
-    final suffix = (options['suffix'] ?? '_compressed').toString();
-    final keepOriginal = (options['keepOriginal'] ?? false) as bool;
-
-    final folders = await _provider.listFolders();
-    final folderIds = folders.map((folder) => folder.id).toSet();
-
-    final videoProcessor = VideoProcessor();
-
-    for (final entry in jobs.entries) {
-      if (!_isRunningFlag) break;
-
-      final job = entry.value;
-      if (job.status == JobStatus.completed) continue;
-
-      if (!folderIds.contains(job.folderPath)) {
-        _log('Album missing for job ${job.displayName} (${job.folderPath})');
-        job.status = JobStatus.completed;
-        await _storage.saveJobs(jobs);
-        continue;
-      }
-
-      job.status = JobStatus.inProgress;
-      await ForegroundNotifier.update(
-        title: 'Squeezing ${job.displayName}',
-        text: keepOriginal ? '' : _buildNotificationText(job),
-      );
-      await _storage.saveJobs(jobs);
-
-      _log('Working on album: ${job.displayName} (id=${job.folderPath})');
-
-      // Index assets for this album (oldest → newest).
-      await _indexAssetsForJob(job);
-      await _storage.saveJobs(jobs);
-
-      await ForegroundNotifier.update(
-        title: 'Squeezing ${_composeDisplayTitle(job)}',
-        text: keepOriginal ? '' : _buildNotificationText(job),
-      );
-
-      // Main processing loop
-      while (_isRunningFlag) {
-        if (_isPausedFlag) {
-          await Future<void>.delayed(const Duration(seconds: 1));
-          continue;
-        }
-
-        final asset = await _findNextAssetForJob(job);
-        if (asset == null) {
-          job.status = JobStatus.completed;
-          await _storage.saveJobs(jobs);
-          _log('Album completed: ${job.displayName}');
-          break;
-        }
-
-        job.currentFilePath = asset.name;
-        await _storage.saveJobs(jobs);
-        await ForegroundNotifier.update(
-          title: 'Squeezing ${_composeDisplayTitle(job)}',
-          text: keepOriginal ? '' : _buildNotificationText(job),
-        );
-
-        // ✅ storage warning
-        await _checkStorageAndWarnIfLow(jobs);
-
-        final file = await _provider.materialize(asset);
-        if (file == null) {
-          _log('Asset file is null for id=${asset.id}, skipping.');
-          _markAssetDone(job, asset.id, 0);
-          await _storage.saveJobs(jobs);
-          continue;
-        }
-
-        // ✅ Skip if already tagged as Squeeze output
-        final alreadyTagged =
-            await videoProcessor.isAlreadyCompressedBySqueeze(file);
-        if (alreadyTagged) {
-          final originalSize = await videoProcessor.safeLength(file);
-          _markAssetDone(job, asset.id, originalSize);
-          await _storage.saveJobs(jobs);
-          continue;
-        }
-
-        // ✅ Encode to app-private temp file, preserving container/extension
-        final handle = await videoProcessor.encodeToTempSameContainer(
-          file,
-          targetCrf: 23,
-        );
-
-        // ✅ Track active session + temp file so pause can clean it up.
-        _activeFfmpegSessionId = await handle.session.getSessionId();
-        _activeTempFile = handle.tempFile;
-        _activeAssetId = asset.id;
-
-        // Wait until success/fail/cancel OR pause/stop triggers cancel.
-        while (true) {
-          if (!_isRunningFlag || _isPausedFlag) {
-            final id = _activeFfmpegSessionId;
-            if (id != null) {
-              try {
-                await FFmpegKit.cancel(id);
-              } catch (_) {}
-            }
-            break;
-          }
-          final rc = await handle.session.getReturnCode();
-          if (rc != null) break;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-        }
-
-        final rc = await handle.session.getReturnCode();
-
-        // ✅ If we paused/stopped (or got a cancel return code), cleanup and DO NOT
-        // mark the asset completed.
-        final bool interrupted =
-            !_isRunningFlag || _isPausedFlag || (rc != null && rc.isValueCancel());
-
-        if (interrupted) {
-          // Best-effort: delete partial temp output so pause doesn't leak storage.
-          await videoProcessor.discardTemp(handle.tempFile);
-
-          // Clear active tracking
-          _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
-
-          // If stop was requested, break out.
-          if (!_isRunningFlag) break;
-
-          // If paused, loop will idle at top until resume.
-          continue;
-        }
-
-        // ✅ Success path
-        if (rc != null && rc.isValueSuccess()) {
-          final originalSize = await videoProcessor.safeLength(file);
-          final compressedSize = await videoProcessor.safeLength(handle.tempFile);
-
-          // ✅ If output is not smaller: discard and keep original
-          final smaller =
-              await videoProcessor.isSmallerThanOriginal(file, handle.tempFile);
-          if (!smaller) {
-            await videoProcessor.discardTemp(handle.tempFile);
-            _markAssetDone(job, asset.id, originalSize);
-            await _storage.saveJobs(jobs);
-
-            _activeFfmpegSessionId = null;
-            _activeTempFile = null;
-            _activeAssetId = null;
-            continue;
-          }
-
-          if (!keepOriginal) {
-            // In-place semantics: defer delete+replace until user clears old files.
-            final item = TrashItem(
-              originalPath: file.path,
-              trashedPath: handle.tempFile.path,
-              bytes: originalSize,
-              compressedBytes: compressedSize,
-              originalExt: handle.ext,
-              trashedAt: DateTime.now(),
-              assetId: asset.id,
-            );
-            await _storage.addTrashItem(item);
-            job.compressedPaths.add(handle.tempFile.path);
-          } else {
-            // Keep-original semantics: create a separate output next to the source.
-            final srcExt = handle.ext;
-            final stem = p.basenameWithoutExtension(file.path);
-            final safeSuffix =
-                suffix.trim().isEmpty ? '_compressed' : suffix.trim();
-            final outPath = p.join(file.parent.path, '$stem$safeSuffix$srcExt');
-
-            // Avoid collisions
-            var finalOut = outPath;
-            int counter = 1;
-            while (await File(finalOut).exists()) {
-              finalOut =
-                  p.join(file.parent.path, '$stem$safeSuffix-$counter$srcExt');
-              counter++;
-            }
-
-            await handle.tempFile.copy(finalOut);
-            await videoProcessor.discardTemp(handle.tempFile);
-
-            // ✅ Make Gallery see it (best-effort)
-            await _scanFileIfAndroid(finalOut);
-
-            job.compressedPaths.add(finalOut);
-          }
-
-          _markAssetDone(job, asset.id, originalSize);
-          await _storage.saveJobs(jobs);
-
-          await ForegroundNotifier.update(
-            title: 'Squeezing ${_composeDisplayTitle(job)}',
-            text: keepOriginal ? '' : _buildNotificationText(job),
-          );
-
-          // Clear active tracking
-          _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
-
-          final isLast = _isLastAssetInJob(job, asset.id);
-          if (!isLast) {
-            for (int i = 0; i < 60; i++) {
-              if (!_isRunningFlag || _isPausedFlag) break;
-              await Future<void>.delayed(const Duration(seconds: 1));
-            }
-          }
-        } else {
-          // Error (non-cancel): record logs and mark asset to avoid infinite loop.
-          try {
-            final allLogs = await handle.session.getAllLogs();
-            final output = allLogs.map((e) => e.getMessage()).join('\n');
-            job.errorMessage = output;
-          } catch (e) {
-            job.errorMessage = e.toString();
-          }
-
-          await videoProcessor.discardTemp(handle.tempFile);
-
-          // Mark done so we don't spin forever on a bad asset.
-          _markAssetDone(job, asset.id, 0);
-          await _storage.saveJobs(jobs);
-
-          // Clear active tracking
-          _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
-
-          if (_isPausedFlag) {
-            while (_isPausedFlag && _isRunningFlag) {
-              await Future<void>.delayed(const Duration(milliseconds: 300));
-            }
-          } else if (!_isRunningFlag) {
-            break;
-          }
-        }
-      }
-    }
-
-    await _finish();
+    await Permission.notification.request();
+    // Complete UI writes before starting the service's exclusive writer.
+    await _storage.saveOptions(manualPause: false, runRequested: true);
+    _paused = false;
+    _waitingReason = null;
+    await ForegroundNotifier.init();
+    await ForegroundNotifier.start(
+      title: 'Setting things up',
+      text: 'Preparing to squeeze…',
+      callback: startCompressionTask,
+    );
+    _running = await FlutterForegroundTask.isRunningService;
   }
 
-  void _markAssetDone(FolderJob job, String id, int originalSize) {
-    job.completedSizes[id] = originalSize;
-    final prev = job.fileIndex[id];
-    job.fileIndex[id] = FileState(
-      originalBytes: prev?.originalBytes ?? originalSize,
-      compressed: true,
-    );
-    job.totalBytes = job.mappedTotalBytes;
-    job.processedBytes = job.mappedCompressedBytes;
+  Future<void> _waitForStop(String command, Duration timeout) async {
+    final start = _starting;
+    if (start != null) {
+      // start() handles its own errors; do not write while a service is starting.
+      try {
+        await start.timeout(timeout);
+      } on TimeoutException {
+        rethrow;
+      } catch (_) {}
+    }
+    if (!Platform.isAndroid) return;
+    final watch = Stopwatch()..start();
+    while (await FlutterForegroundTask.isRunningService) {
+      FlutterForegroundTask.sendDataToTask(command);
+      if (watch.elapsed >= timeout) {
+        throw TimeoutException('Compression is finishing a safe operation', timeout);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    _running = false;
+    _waitingReason = null;
   }
 
   Future<void> pause() async {
-    _isPausedFlag = true;
-
-    // ✅ Cancel current ffmpeg session (if any)
-    final id = _activeFfmpegSessionId;
-    if (id != null) {
-      try {
-        await FFmpegKit.cancel(id);
-      } catch (_) {}
+    if (_stopping || _clearing) return;
+    _stopping = true;
+    try {
+      await _waitForStop('pause', const Duration(seconds: 30));
+      await _storage.saveOptions(manualPause: true, runRequested: false);
+      _paused = true;
+    } on TimeoutException {
+      _toast('Finishing the current operation before pausing.');
+    } finally {
+      _stopping = false;
     }
-
-    // ✅ Delete incomplete temp output (if any)
-    final tmp = _activeTempFile;
-    if (tmp != null) {
-      try {
-        if (await tmp.exists()) {
-          await tmp.delete();
-        }
-      } catch (_) {}
-    }
-
-    // ✅ Clear active tracking; IMPORTANT: we do NOT mark any asset "done" here.
-    _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
-
-    await ForegroundNotifier.update(
-      text:
-          'Paused • ${DateTime.now().toLocal().toString().split(' ')[1].substring(0, 8)}',
-    );
-    _log('PAUSE requested');
   }
 
   Future<void> resume() async {
-    _isPausedFlag = false;
-    await ForegroundNotifier.update(text: 'Resumed');
-    _log('RESUME');
+    if (_stopping || _clearing || _starting != null) return;
+    await start();
   }
 
-  Future<void> stopAndWait({Duration timeout = const Duration(seconds: 5)}) async {
-    _isRunningFlag = false;
-    _isPausedFlag = false;
-    _log('STOP requested');
-
-    final id = _activeFfmpegSessionId;
-    if (id != null) {
-      try {
-        await FFmpegKit.cancel(id);
-      } catch (_) {}
+  Future<void> stopAndWait({
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    if (_stopping || _clearing) {
+      throw TimeoutException('Another operation is finishing');
     }
-
-    // Best-effort cleanup of temp file on stop as well.
-    final tmp = _activeTempFile;
-    if (tmp != null) {
-      try {
-        if (await tmp.exists()) {
-          await tmp.delete();
-        }
-      } catch (_) {}
-    }
-
-    _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
-
-    final future = _stopBarrier?.future;
-    if (future != null) {
-      try {
-        await future.timeout(timeout);
-      } catch (_) {}
+    _stopping = true;
+    try {
+      await _waitForStop('stop', timeout);
+      await _storage.saveOptions(manualPause: true, runRequested: false);
+      _paused = false;
+    } finally {
+      _stopping = false;
     }
   }
 
   Future<void> stop() => stopAndWait();
 
-  /// Called from the Status/Settings tab's "Clear old files" button.
-  ///
-  /// Deletes originals via MediaStore (user-confirmed) and then copies the temp
-  /// compressed bytes back into the original path.
-  ///
-  /// ✅ After copying, we call MediaScanner so Gallery picks it up.
   Future<void> clearOldFiles() async {
-    // ✅ Start from validated list so we don't ask for deletion if temp outputs vanished.
-    final items = await _storage.loadTrashValidated();
-    if (items.isEmpty) return;
-
-    // 1) Ask Android/MediaStore to delete originals (user may deny).
-    final ids = items
-        .map((e) => e.assetId.trim())
-        .where((id) => id.isNotEmpty)
-        .toList();
-
-    bool deleteCallFailed = false;
-    if (ids.isNotEmpty) {
-      try {
-        await PhotoManager.editor.deleteWithIds(ids);
-      } catch (e) {
-        deleteCallFailed = true;
-        _log('Failed to delete originals via MediaStore: $e');
-        _toast('Could not delete old videos. Please try again.');
-      }
-    }
-
-    // 2) Verify per-item, finalize replacement, and only then remove from trash.
-    final List<TrashItem> stillPending = [];
-
-    for (final item in items) {
-      final tempFile = File(item.trashedPath);
-
-      final tempExists = await _safeExists(tempFile);
-      if (!tempExists) {
-        continue; // can't finalize
-      }
-
-      final deleted = await _isOriginalDefinitelyDeleted(item);
-      if (!deleted) {
-        stillPending.add(item);
-        continue;
-      }
-
-      final ok = await _finalizeReplacement(
-        tempFile: tempFile,
-        originalPath: item.originalPath,
-      );
-
-      if (!ok) {
-        stillPending.add(item);
-        continue;
-      }
-    }
-
-    await _storage.saveTrash(stillPending);
-    if (deleteCallFailed) return;
-  }
-
-  Future<bool> _safeExists(File f) async {
+    if (_clearing || _stopping || _starting != null) return;
+    _clearing = true;
+    var restart = false;
     try {
-      return await f.exists();
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<bool> _isOriginalDefinitelyDeleted(TrashItem item) async {
-    bool assetGone = false;
-    bool pathGone = false;
-
-    final id = item.assetId.trim();
-    if (id.isNotEmpty) {
-      try {
-        final ent = await AssetEntity.fromId(id);
-        assetGone = (ent == null);
-      } catch (_) {
-        assetGone = false;
+      final wasPaused = _paused;
+      final wasRunning = Platform.isAndroid &&
+          await FlutterForegroundTask.isRunningService;
+      // The service must relinquish ownership before the UI updates the
+      // replacement journal. Never stop it forcibly while writing files.
+      if (wasRunning) {
+        await _waitForStop('stop', const Duration(seconds: 30));
       }
+      restart = wasRunning && !wasPaused;
+      await LocalReplacementService().clearOldFiles();
+    } on TimeoutException {
+      _toast('Finishing the current operation. Try clearing old files again.');
+    } finally {
+      _clearing = false;
     }
-
-    try {
-      pathGone = !(await File(item.originalPath).exists());
-    } catch (_) {
-      pathGone = false;
-    }
-
-    if (id.isNotEmpty) return assetGone || pathGone;
-    return pathGone;
+    if (restart) unawaited(start());
   }
 
-  Future<bool> _finalizeReplacement({
-    required File tempFile,
-    required String originalPath,
-  }) async {
-    try {
-      final parent = Directory(File(originalPath).parent.path);
-      if (!await parent.exists()) {
-        await parent.create(recursive: true);
-      }
-
-      // Copy temp bytes into original path
-      await tempFile.copy(originalPath);
-
-      // ✅ Tell Android to index this new file so Gallery shows it.
-      await _scanFileIfAndroid(originalPath);
-
-      // Delete temp (best-effort)
-      try {
-        await tempFile.delete();
-      } catch (_) {}
-
-      return true;
-    } catch (e) {
-      _log('Failed to finalize replacement to $originalPath: $e');
-      _toast('Failed to save a compressed file. Please try again.');
-      return false;
-    }
-  }
-
-  Future<void> _scanFileIfAndroid(String path) async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _mediaScannerChannel.invokeMethod<void>('scanFile', {'path': path});
-    } catch (e) {
-      // Non-fatal: file exists; gallery may update later.
-      _log('Media scan failed for $path: $e');
-    }
-  }
-
-  void _log(String message) {
-    // print(message);
-  }
-
-  void _toast(String msg) {
-    Fluttertoast.showToast(msg: msg, toastLength: Toast.LENGTH_LONG);
-  }
-
-  String _composeDisplayTitle(FolderJob job) => job.displayName;
-
-  String _buildNotificationText(FolderJob job) {
-    final completedFileCount =
-        job.fileIndex.values.where((a) => a.compressed).length;
-    final totalFileCount = job.fileIndex.length;
-    return 'Completed: $completedFileCount / $totalFileCount (${_formatPercent(completedFileCount, totalFileCount)})';
-  }
-
-  String _formatPercent(int done, int total) {
-    if (total <= 0) return '0%';
-    final pct = (done / total * 100).clamp(0, 100);
-    return '${pct.toStringAsFixed(1)}%';
-  }
-
-  int _bytesLeftAcrossJobs(Map<String, FolderJob> jobs) {
-    var sum = 0;
-    for (final job in jobs.values) {
-      for (final entry in job.fileIndex.entries) {
-        if (!entry.value.compressed) {
-          sum += entry.value.originalBytes;
-        }
-      }
-    }
-    return sum;
-  }
-
-  Future<void> _checkStorageAndWarnIfLow(Map<String, FolderJob> jobs) async {
-    if (!Platform.isAndroid) return;
-
-    final freeBytes = await StorageSpaceHelper.getFreeBytes();
-    final bytesLeft = _bytesLeftAcrossJobs(jobs);
-
-    // ✅ Use validated trash: if temps are gone, don’t warn about “clear old files”.
-    final hasPendingOldFiles = (await _storage.loadTrashValidated()).isNotEmpty;
-
-    if (freeBytes <= 0 || bytesLeft <= 0 || !hasPendingOldFiles) return;
-
-    if (freeBytes < bytesLeft * 2) {
-      _toast('Storage is getting low. Open Squeeze and clear old files.');
-      await ForegroundNotifier.update(
-        text: 'Low storage: open Squeeze and clear old files',
-      );
-
-      final ratio = (bytesLeft * 2) / freeBytes;
-      final seconds = (ratio * 5).clamp(3, 30).toInt();
-      for (int i = 0; i < seconds; i++) {
-        if (!_isRunningFlag || _isPausedFlag) break;
-        await Future<void>.delayed(const Duration(seconds: 1));
-      }
-    }
-  }
-
-  Future<void> _finish() async {
-    try {
-      // ✅ Only show "Tap to clear old files" if validated temps still exist.
-      final pending = await _storage.loadTrashValidated();
-      if (pending.isNotEmpty) {
-        await ForegroundNotifier.update(
-          title: 'Compression finished',
-          text: 'Tap to clear old files.',
-        );
-      } else {
-        await ForegroundNotifier.update(
-          title: 'Compression finished',
-        );
-      }
-    } catch (_) {}
-
-    _isRunningFlag = false;
-    _isPausedFlag = false;
-    _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
-
-    await ForegroundNotifier.stop();
-
-    if (!(_stopBarrier?.isCompleted ?? true)) {
-      _stopBarrier!.complete();
-    }
-    _stopBarrier = null;
-    _log('Compression STOP (done or stopped)');
-  }
-
-  Future<void> _indexAssetsForJob(FolderJob job) async {
-    final metas = <StorageVideo>[];
-    try {
-      await for (final video in _provider.listVideos(job.folderPath)) {
-        metas.add(video);
-      }
-    } catch (e) {
-      _log('Error indexing assets for album ${job.displayName}: $e');
-    }
-
-    metas.sort((a, b) => a.createdAt.compareTo(b.createdAt));
-
-    final Map<String, FileState> nextIndex = <String, FileState>{};
-    for (final meta in metas) {
-      final alreadyCompressed = job.completedSizes.containsKey(meta.id);
-      nextIndex[meta.id] = FileState(
-        originalBytes: meta.originalBytes,
-        compressed: alreadyCompressed,
-      );
-    }
-
-    job.fileIndex = nextIndex;
-    job.totalBytes = job.mappedTotalBytes;
-    job.processedBytes = job.mappedCompressedBytes;
-  }
-
-  Future<StorageVideo?> _findNextAssetForJob(FolderJob job) async {
-    for (final entry in job.fileIndex.entries) {
-      final id = entry.key;
-      final fs = entry.value;
-      if (fs.compressed) continue;
-
-      final asset = await _provider.getVideo(id);
-      if (asset == null) {
-        _markAssetDone(job, id, fs.originalBytes);
-        final jobs = await _storage.loadJobs();
-        await _storage.saveJobs(jobs);
-        continue;
-      }
-      return asset;
-    }
-    return null;
+  void _toast(String message) {
+    Fluttertoast.showToast(msg: message, toastLength: Toast.LENGTH_LONG);
   }
 }

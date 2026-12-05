@@ -12,10 +12,9 @@ class VideoProcessor {
     // print(msg);
   }
 
-  String _quote(String s) => '"${s.replaceAll('"', r'\"')}"';
 
   Future<Directory> _getTempDir() async {
-    final base = await getTemporaryDirectory();
+    final base = await getApplicationSupportDirectory();
     final dir = Directory(p.join(base.path, 'squeeze_encode_tmp'));
     if (!await dir.exists()) {
       await dir.create(recursive: true);
@@ -143,7 +142,7 @@ class VideoProcessor {
     final cmd = <String>[
       '-y',
       '-i',
-      _quote(input.path),
+      input.path,
 
       // ✅ Tag outputs so we never re-compress (preserving existing metadata)
       ...metadataArgs,
@@ -194,7 +193,7 @@ class VideoProcessor {
       }
     }
 
-    cmd.add(_quote(outPath));
+    cmd.add(outPath);
     return cmd;
   }
 
@@ -226,13 +225,62 @@ class VideoProcessor {
     );
 
     _log('FFmpeg: ${cmd.join(' ')}');
-    final session = await FFmpegKit.executeAsync(cmd.join(' '));
+    final session = await FFmpegKit.executeWithArgumentsAsync(cmd);
     return (session: session, tempFile: File(tempPath), ext: ext);
   }
 
   Future<bool> isSmallerThanOriginal(File input, File temp) async {
     try {
-      return (await temp.length()) < (await input.length());
+      final size = await temp.length();
+      return size > 0 && size < await input.length();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reject missing streams, truncated duration and changes to essential
+  /// stream properties before any replacement is offered.
+  Future<bool> validateOutput(File input, File output) async {
+    try {
+      if (!await isSmallerThanOriginal(input, output)) return false;
+      final original = (await FFprobeKit.getMediaInformation(input.path))
+          .getMediaInformation();
+      final compressed = (await FFprobeKit.getMediaInformation(output.path))
+          .getMediaInformation();
+      if (original == null || compressed == null) return false;
+      final before = double.tryParse(original.getDuration() ?? '');
+      final after = double.tryParse(compressed.getDuration() ?? '');
+      if (before == null || after == null || !before.isFinite ||
+          !after.isFinite || before <= 0 || after <= 0 ||
+          (before - after).abs() > 0.5 + before * 0.005) return false;
+      final originalStreams = original.getStreams();
+      final outputStreams = compressed.getStreams();
+      if (originalStreams == null || outputStreams == null) return false;
+      final source = originalStreams.map((s) => s.getAllProperties() ?? {}).toList();
+      final target = outputStreams.map((s) => s.getAllProperties() ?? {}).toList();
+      if (source.length != target.length ||
+          !source.any((s) => s['codec_type'] == 'video')) return false;
+      for (final type in ['video', 'audio']) {
+        final a = source.where((s) => s['codec_type'] == type).toList();
+        final b = target.where((s) => s['codec_type'] == type).toList();
+        if (a.length != b.length) return false;
+        for (var i = 0; i < a.length; i++) {
+          final fields = type == 'video'
+              ? ['width', 'height', 'color_transfer', 'color_primaries', 'color_space']
+              : ['channels', 'sample_rate'];
+          for (final field in fields) {
+            if (a[i][field] != null && a[i][field] != b[i][field]) return false;
+          }
+          if (type == 'video' &&
+              (a[i]['pix_fmt']?.toString().contains('10') == true ||
+               a[i]['pix_fmt']?.toString().contains('12') == true ||
+               a[i]['color_transfer'] == 'smpte2084' ||
+               a[i]['color_transfer'] == 'arib-std-b67')) return false;
+        }
+      }
+      if (source.any((s) => s['codec_type'] != 'video' &&
+          s['codec_type'] != 'audio')) return false;
+      return true;
     } catch (_) {
       return false;
     }

@@ -1,0 +1,15 @@
+name: squeeze_platform
+description: Android resource and storage access for Squeeze.
+version: 0.1.0
+publish_to: 'none'
+environment:
+  sdk: ^3.5.4
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.ertelek.squeeze.platform
+        pluginClass: SqueezePlatformPlugin

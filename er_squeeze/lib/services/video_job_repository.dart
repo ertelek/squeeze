@@ -1,15 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/video_job.dart';
 
 /// Small, versioned queue store for a single owning worker. All operations
 /// through this instance are serialized; the UI must not open another writer.
 /// Keep it in application-support storage, not the evictable cache directory.
-/// The legacy local workflow remains separate until the worker is migrated.
 class VideoJobRepository {
   VideoJobRepository(this.file);
+
+  static Future<VideoJobRepository> open() async {
+    final directory = await getApplicationSupportDirectory();
+    return VideoJobRepository(File('${directory.path}/video_jobs.json'));
+  }
 
   final File file;
   Future<void> _tail = Future<void>.value();
@@ -54,6 +59,9 @@ class VideoJobRepository {
 
   Future<List<VideoJob>> load() =>
       _serialize(() async => (await _read()).values.toList());
+
+  Future<VideoJob?> find(VideoJobKey key) =>
+      _serialize(() async => (await _read())[key]);
 
   /// Discovery is idempotent and cannot reset an existing checkpoint.
   Future<bool> enqueue(VideoJob job) => _serialize(() async {

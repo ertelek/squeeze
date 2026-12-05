@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -43,9 +44,10 @@ class _SettingsTabState extends State<SettingsTab> {
   bool get _hasOldFiles => _oldCount > 0;
 
   bool _isInitialLoading = true;
+  Timer? _workerStatusTimer;
 
   bool get _shouldDisableStart {
-    if (_manager.isRunning) return false;
+    if (_manager.isRunning || _manager.isPaused) return false;
     if (_hasOldFiles) return true;
     if (_selectedAlbumIds.isEmpty) return true;
     if (_keepOriginal && _suffixCtl.text.trim().isEmpty) return true;
@@ -61,10 +63,15 @@ class _SettingsTabState extends State<SettingsTab> {
   void initState() {
     super.initState();
     _runInitialLoad();
+    _workerStatusTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      await _manager.syncServiceState();
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
+    _workerStatusTimer?.cancel();
     _suffixCtl.dispose();
     super.dispose();
   }
@@ -73,6 +80,7 @@ class _SettingsTabState extends State<SettingsTab> {
     if (mounted) setState(() => _isInitialLoading = true);
 
     try {
+      await _manager.syncServiceState();
       await _loadAlbumsForSelection();
       await _loadPersistedState();
       await _loadOldFilesStats();
@@ -368,14 +376,23 @@ class _SettingsTabState extends State<SettingsTab> {
 
   Future<void> _onStartStopPressed() async {
     if (_isLocked) {
+      try {
+        await _manager.stopAndWait();
+      } on TimeoutException {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Finishing the current operation. Try stopping again.'),
+          ));
+        }
+        return;
+      }
       _selectedAlbumIds.clear();
       _jobs.clear();
       await _storage.saveJobs({});
-      await _storage.saveOptions(selectedFolders: []);
+      await _storage.saveOptions(selectedFolders: [], manualPause: false, runRequested: false);
       _albums = [];
       if (mounted) setState(() {});
 
-      await _manager.stopAndWait();
       await _runInitialLoad();
       return;
     }
