@@ -11,6 +11,8 @@ import 'package:photo_manager/photo_manager.dart';
 import '../models/folder_job.dart';
 import '../models/job_status.dart';
 import '../models/trash_item.dart';
+import '../providers/local_storage_provider.dart';
+import '../providers/storage_provider.dart';
 import '../services/foreground_notifier.dart';
 import '../services/storage.dart';
 import '../services/video_processor.dart';
@@ -24,6 +26,7 @@ class CompressionManager {
   factory CompressionManager() => _instance;
 
   final StorageService _storage = StorageService();
+  final StorageProvider _provider = LocalStorageProvider();
 
   // ✅ MediaScanner channel (Android only)
   static const MethodChannel _mediaScannerChannel =
@@ -99,12 +102,8 @@ class CompressionManager {
     final suffix = (options['suffix'] ?? '_compressed').toString();
     final keepOriginal = (options['keepOriginal'] ?? false) as bool;
 
-    // Preload albums map: album id → AssetPathEntity
-    final allPaths =
-        await PhotoManager.getAssetPathList(type: RequestType.video);
-    final Map<String, AssetPathEntity> pathById = {
-      for (final pth in allPaths) pth.id: pth,
-    };
+    final folders = await _provider.listFolders();
+    final folderIds = folders.map((folder) => folder.id).toSet();
 
     final videoProcessor = VideoProcessor();
 
@@ -114,8 +113,7 @@ class CompressionManager {
       final job = entry.value;
       if (job.status == JobStatus.completed) continue;
 
-      final pathEntity = pathById[job.folderPath];
-      if (pathEntity == null) {
+      if (!folderIds.contains(job.folderPath)) {
         _log('Album missing for job ${job.displayName} (${job.folderPath})');
         job.status = JobStatus.completed;
         await _storage.saveJobs(jobs);
@@ -129,10 +127,10 @@ class CompressionManager {
       );
       await _storage.saveJobs(jobs);
 
-      _log('Working on album: ${job.displayName} (id=${pathEntity.id})');
+      _log('Working on album: ${job.displayName} (id=${job.folderPath})');
 
       // Index assets for this album (oldest → newest).
-      await _indexAssetsForJob(pathEntity, job);
+      await _indexAssetsForJob(job);
       await _storage.saveJobs(jobs);
 
       await ForegroundNotifier.update(
@@ -155,7 +153,7 @@ class CompressionManager {
           break;
         }
 
-        job.currentFilePath = asset.title ?? 'Video';
+        job.currentFilePath = asset.name;
         await _storage.saveJobs(jobs);
         await ForegroundNotifier.update(
           title: 'Squeezing ${_composeDisplayTitle(job)}',
@@ -165,7 +163,7 @@ class CompressionManager {
         // ✅ storage warning
         await _checkStorageAndWarnIfLow(jobs);
 
-        final file = await asset.file;
+        final file = await _provider.materialize(asset);
         if (file == null) {
           _log('Asset file is null for id=${asset.id}, skipping.');
           _markAssetDone(job, asset.id, 0);
@@ -655,36 +653,11 @@ class CompressionManager {
     _log('Compression STOP (done or stopped)');
   }
 
-  Future<void> _indexAssetsForJob(
-    AssetPathEntity pathEntity,
-    FolderJob job,
-  ) async {
-    final List<_AssetMeta> metas = <_AssetMeta>[];
-
+  Future<void> _indexAssetsForJob(FolderJob job) async {
+    final metas = <StorageVideo>[];
     try {
-      final total = await pathEntity.assetCountAsync;
-      const pageSize = 50;
-      for (int start = 0; start < total; start += pageSize) {
-        final end = (start + pageSize) > total ? total : (start + pageSize);
-        final assets =
-            await pathEntity.getAssetListRange(start: start, end: end);
-        for (final asset in assets) {
-          if (asset.type != AssetType.video) continue;
-
-          int sizeBytes = 0;
-          try {
-            final f = await asset.file;
-            if (f != null) sizeBytes = await f.length();
-          } catch (_) {
-            sizeBytes = 0;
-          }
-
-          metas.add(_AssetMeta(
-            id: asset.id,
-            originalBytes: sizeBytes,
-            createdAt: asset.createDateTime,
-          ));
-        }
+      await for (final video in _provider.listVideos(job.folderPath)) {
+        metas.add(video);
       }
     } catch (e) {
       _log('Error indexing assets for album ${job.displayName}: $e');
@@ -706,14 +679,14 @@ class CompressionManager {
     job.processedBytes = job.mappedCompressedBytes;
   }
 
-  Future<AssetEntity?> _findNextAssetForJob(FolderJob job) async {
+  Future<StorageVideo?> _findNextAssetForJob(FolderJob job) async {
     for (final entry in job.fileIndex.entries) {
       final id = entry.key;
       final fs = entry.value;
       if (fs.compressed) continue;
 
-      final asset = await AssetEntity.fromId(id);
-      if (asset == null || asset.type != AssetType.video) {
+      final asset = await _provider.getVideo(id);
+      if (asset == null) {
         _markAssetDone(job, id, fs.originalBytes);
         final jobs = await _storage.loadJobs();
         await _storage.saveJobs(jobs);
@@ -723,17 +696,4 @@ class CompressionManager {
     }
     return null;
   }
-}
-
-/// Internal metadata holder used when indexing albums.
-class _AssetMeta {
-  final String id;
-  final int originalBytes;
-  final DateTime createdAt;
-
-  _AssetMeta({
-    required this.id,
-    required this.originalBytes,
-    required this.createdAt,
-  });
 }
