@@ -17,6 +17,7 @@ import '../services/foreground_notifier.dart';
 import '../services/storage.dart';
 import '../services/video_processor.dart';
 import 'storage_space_helper.dart';
+import 'file_integrity.dart';
 
 /// Coordinates scanning video albums via MediaStore (photo_manager),
 /// re-encoding videos, progress accounting, and foreground notifications.
@@ -34,6 +35,8 @@ class CompressionManager {
 
   bool _isRunningFlag = false;
   bool _isPausedFlag = false;
+  bool _cancelRequested = false;
+  bool _clearingOldFiles = false;
   int? _activeFfmpegSessionId;
   Completer<void>? _stopBarrier;
 
@@ -54,13 +57,24 @@ class CompressionManager {
   }
 
   Future<void> start() async {
-    if (_isRunningFlag) return;
+    if (_stopBarrier != null) return;
 
     _isRunningFlag = true;
     _isPausedFlag = false;
     _stopBarrier = Completer<void>();
     _log('Compression START');
+    _cancelRequested = false;
+    try {
+      await _run();
+    } catch (e) {
+      _log('Compression stopped: $e');
+      _toast('Compression was interrupted. Open Squeeze to try again.');
+    } finally {
+      await _finish();
+    }
+  }
 
+  Future<void> _run() async {
     await ForegroundNotifier.init();
     if (Platform.isAndroid) {
       await Permission.notification.request();
@@ -87,13 +101,11 @@ class CompressionManager {
       _toast(
         'Please grant full media access in Settings to start compression.',
       );
-      await _finish();
       return;
     }
 
     if (!(ps.isAuth || ps.hasAccess)) {
       _toast('Permission to access videos was denied.');
-      await _finish();
       return;
     }
 
@@ -181,7 +193,18 @@ class CompressionManager {
           continue;
         }
 
-        // ✅ Encode to app-private temp file, preserving container/extension
+        final pending = await _storage.loadTrashValidated();
+        if (pending.any((item) => item.assetId == asset.id)) {
+          _markAssetDone(job, asset.id, await videoProcessor.safeLength(file));
+          await _storage.saveJobs(jobs);
+          continue;
+        }
+        if (!_isRunningFlag || _isPausedFlag) continue;
+        final sourceDigest = await FileIntegrity.digest(file);
+        if (!_isRunningFlag || _isPausedFlag) continue;
+        _cancelRequested = false;
+
+        // Encode into private storage, preserving container/extension.
         final handle = await videoProcessor.encodeToTempSameContainer(
           file,
           targetCrf: 23,
@@ -192,19 +215,19 @@ class CompressionManager {
         _activeTempFile = handle.tempFile;
         _activeAssetId = asset.id;
 
-        // Wait until success/fail/cancel OR pause/stop triggers cancel.
+        // Only the owning loop removes output, after FFmpeg has stopped.
+        var cancellationSent = false;
         while (true) {
-          if (!_isRunningFlag || _isPausedFlag) {
+          if ((!_isRunningFlag || _isPausedFlag || _cancelRequested) &&
+              !cancellationSent) {
+            _cancelRequested = true;
             final id = _activeFfmpegSessionId;
             if (id != null) {
-              try {
-                await FFmpegKit.cancel(id);
-              } catch (_) {}
+              await FFmpegKit.cancel(id);
+              cancellationSent = true;
             }
-            break;
           }
-          final rc = await handle.session.getReturnCode();
-          if (rc != null) break;
+          if (await handle.session.getReturnCode() != null) break;
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
 
@@ -213,7 +236,8 @@ class CompressionManager {
         // ✅ If we paused/stopped (or got a cancel return code), cleanup and DO NOT
         // mark the asset completed.
         final bool interrupted =
-            !_isRunningFlag || _isPausedFlag || (rc != null && rc.isValueCancel());
+            !_isRunningFlag || _isPausedFlag || _cancelRequested ||
+            (rc != null && rc.isValueCancel());
 
         if (interrupted) {
           // Best-effort: delete partial temp output so pause doesn't leak storage.
@@ -238,7 +262,8 @@ class CompressionManager {
 
           // ✅ If output is not smaller: discard and keep original
           final smaller =
-              await videoProcessor.isSmallerThanOriginal(file, handle.tempFile);
+              await videoProcessor.validateOutput(file, handle.tempFile) &&
+              await FileIntegrity.matches(file, originalSize, sourceDigest);
           if (!smaller) {
             await videoProcessor.discardTemp(handle.tempFile);
             _markAssetDone(job, asset.id, originalSize);
@@ -250,6 +275,13 @@ class CompressionManager {
             continue;
           }
 
+          if (!_isRunningFlag || _isPausedFlag || _cancelRequested) {
+            await videoProcessor.discardTemp(handle.tempFile);
+            _activeFfmpegSessionId = null;
+            _activeTempFile = null;
+            _activeAssetId = null;
+            continue;
+          }
           if (!keepOriginal) {
             // In-place semantics: defer delete+replace until user clears old files.
             final item = TrashItem(
@@ -260,6 +292,8 @@ class CompressionManager {
               originalExt: handle.ext,
               trashedAt: DateTime.now(),
               assetId: asset.id,
+              sourceSha256: sourceDigest,
+              outputSha256: await FileIntegrity.digest(handle.tempFile),
             );
             await _storage.addTrashItem(item);
             job.compressedPaths.add(handle.tempFile.path);
@@ -341,7 +375,6 @@ class CompressionManager {
       }
     }
 
-    await _finish();
   }
 
   void _markAssetDone(FolderJob job, String id, int originalSize) {
@@ -356,199 +389,109 @@ class CompressionManager {
   }
 
   Future<void> pause() async {
+    if (!_isRunningFlag) return;
     _isPausedFlag = true;
-
-    // ✅ Cancel current ffmpeg session (if any)
-    final id = _activeFfmpegSessionId;
-    if (id != null) {
-      try {
-        await FFmpegKit.cancel(id);
-      } catch (_) {}
-    }
-
-    // ✅ Delete incomplete temp output (if any)
-    final tmp = _activeTempFile;
-    if (tmp != null) {
-      try {
-        if (await tmp.exists()) {
-          await tmp.delete();
-        }
-      } catch (_) {}
-    }
-
-    // ✅ Clear active tracking; IMPORTANT: we do NOT mark any asset "done" here.
-    _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
-
-    await ForegroundNotifier.update(
-      text:
-          'Paused • ${DateTime.now().toLocal().toString().split(' ')[1].substring(0, 8)}',
-    );
-    _log('PAUSE requested');
+    _cancelRequested = true;
+    await _storage.saveOptions(manualPause: true);
+    await ForegroundNotifier.update(text: 'Paused');
   }
 
   Future<void> resume() async {
+    await _storage.saveOptions(manualPause: false);
     _isPausedFlag = false;
     await ForegroundNotifier.update(text: 'Resumed');
-    _log('RESUME');
   }
 
-  Future<void> stopAndWait({Duration timeout = const Duration(seconds: 5)}) async {
+  Future<void> stopAndWait({
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
     _isRunningFlag = false;
     _isPausedFlag = false;
-    _log('STOP requested');
-
-    final id = _activeFfmpegSessionId;
-    if (id != null) {
-      try {
-        await FFmpegKit.cancel(id);
-      } catch (_) {}
-    }
-
-    // Best-effort cleanup of temp file on stop as well.
-    final tmp = _activeTempFile;
-    if (tmp != null) {
-      try {
-        if (await tmp.exists()) {
-          await tmp.delete();
-        }
-      } catch (_) {}
-    }
-
-    _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
-
+    _cancelRequested = true;
     final future = _stopBarrier?.future;
-    if (future != null) {
-      try {
-        await future.timeout(timeout);
-      } catch (_) {}
-    }
+    if (future != null) await future.timeout(timeout);
+    await _storage.saveOptions(manualPause: false);
   }
 
   Future<void> stop() => stopAndWait();
 
-  /// Called from the Status/Settings tab's "Clear old files" button.
-  ///
-  /// Deletes originals via MediaStore (user-confirmed) and then copies the temp
-  /// compressed bytes back into the original path.
-  ///
-  /// ✅ After copying, we call MediaScanner so Gallery picks it up.
+  /// Publish and verify the replacement before requesting deletion.
   Future<void> clearOldFiles() async {
-    // ✅ Start from validated list so we don't ask for deletion if temp outputs vanished.
-    final items = await _storage.loadTrashValidated();
-    if (items.isEmpty) return;
-
-    // 1) Ask Android/MediaStore to delete originals (user may deny).
-    final ids = items
-        .map((e) => e.assetId.trim())
-        .where((id) => id.isNotEmpty)
-        .toList();
-
-    bool deleteCallFailed = false;
-    if (ids.isNotEmpty) {
-      try {
-        await PhotoManager.editor.deleteWithIds(ids);
-      } catch (e) {
-        deleteCallFailed = true;
-        _log('Failed to delete originals via MediaStore: $e');
-        _toast('Could not delete old videos. Please try again.');
+    if (_clearingOldFiles) return;
+    _clearingOldFiles = true;
+    try {
+      final items = await _storage.loadTrashValidated();
+      for (final item in items) {
+        try {
+          await _clearOne(item);
+        } catch (e) {
+          _log('Could not finalize replacement: $e');
+          _toast('Could not finish saving a video. Its recovery record was kept.');
+        }
       }
+    } finally {
+      _clearingOldFiles = false;
     }
+  }
 
-    // 2) Verify per-item, finalize replacement, and only then remove from trash.
-    final List<TrashItem> stillPending = [];
-
-    for (final item in items) {
-      final tempFile = File(item.trashedPath);
-
-      final tempExists = await _safeExists(tempFile);
-      if (!tempExists) {
-        continue; // can't finalize
-      }
-
-      final deleted = await _isOriginalDefinitelyDeleted(item);
-      if (!deleted) {
-        stillPending.add(item);
-        continue;
-      }
-
-      final ok = await _finalizeReplacement(
-        tempFile: tempFile,
-        originalPath: item.originalPath,
+  Future<void> _clearOne(TrashItem item) async {
+    final staged = File(item.trashedPath);
+    var digest = item.outputSha256;
+    final source = item.assetId.isEmpty
+        ? null
+        : await AssetEntity.fromId(item.assetId);
+    final sourceFile = await source?.file;
+    if (digest == null) {
+      // Existing records without a source digest are recovered as copies.
+      if (await staged.length() != item.compressedBytes ||
+          item.compressedBytes <= 0) return;
+      if (sourceFile != null &&
+          !await VideoProcessor().validateOutput(sourceFile, staged)) return;
+      digest = await FileIntegrity.digest(staged);
+    }
+    var replacement = item.replacementAssetId == null
+        ? null
+        : await AssetEntity.fromId(item.replacementAssetId!);
+    if (replacement == null) {
+      if (!await FileIntegrity.matches(staged, item.compressedBytes, digest)) return;
+      replacement = await PhotoManager.editor.saveVideo(
+        staged,
+        title: p.basename(item.originalPath),
+        relativePath: Platform.isAndroid ? source?.relativePath : null,
       );
+      if (replacement == null || replacement.id == item.assetId) return;
+      item = item.withReplacement(replacement.id);
+      await _storage.updateTrashItem(item);
+    }
+    final savedFile = await replacement.file;
+    if (savedFile == null ||
+        !await FileIntegrity.matches(savedFile, item.compressedBytes, digest)) {
+      return;
+    }
 
-      if (!ok) {
-        stillPending.add(item);
-        continue;
+    if (source != null) {
+      final current = await AssetEntity.fromId(item.assetId);
+      final currentFile = await current?.file;
+      final sameAlbum = Platform.isAndroid &&
+          current?.relativePath != null &&
+          current?.relativePath == replacement.relativePath;
+      final currentDigest = currentFile == null
+          ? null
+          : await FileIntegrity.digest(currentFile);
+      if (FileIntegrity.canRemoveOriginal(
+        expectedSource: item.sourceSha256,
+        currentSource: currentDigest,
+        replacementVerified: true,
+        sameAlbum: sameAlbum,
+      )) {
+        final deleted = await PhotoManager.editor.deleteWithIds([item.assetId]);
+        if (!deleted.contains(item.assetId)) return;
+      } else {
+        _toast('Compressed copy saved. The original was kept for safety.');
       }
     }
-
-    await _storage.saveTrash(stillPending);
-    if (deleteCallFailed) return;
-  }
-
-  Future<bool> _safeExists(File f) async {
-    try {
-      return await f.exists();
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<bool> _isOriginalDefinitelyDeleted(TrashItem item) async {
-    bool assetGone = false;
-    bool pathGone = false;
-
-    final id = item.assetId.trim();
-    if (id.isNotEmpty) {
-      try {
-        final ent = await AssetEntity.fromId(id);
-        assetGone = (ent == null);
-      } catch (_) {
-        assetGone = false;
-      }
-    }
-
-    try {
-      pathGone = !(await File(item.originalPath).exists());
-    } catch (_) {
-      pathGone = false;
-    }
-
-    if (id.isNotEmpty) return assetGone || pathGone;
-    return pathGone;
-  }
-
-  Future<bool> _finalizeReplacement({
-    required File tempFile,
-    required String originalPath,
-  }) async {
-    try {
-      final parent = Directory(File(originalPath).parent.path);
-      if (!await parent.exists()) {
-        await parent.create(recursive: true);
-      }
-
-      // Copy temp bytes into original path
-      await tempFile.copy(originalPath);
-
-      // ✅ Tell Android to index this new file so Gallery shows it.
-      await _scanFileIfAndroid(originalPath);
-
-      // Delete temp (best-effort)
-      try {
-        await tempFile.delete();
-      } catch (_) {}
-
-      return true;
-    } catch (e) {
-      _log('Failed to finalize replacement to $originalPath: $e');
-      _toast('Failed to save a compressed file. Please try again.');
-      return false;
-    }
+    await _storage.removeTrashItem(item);
+    await VideoProcessor().discardTemp(staged);
   }
 
   Future<void> _scanFileIfAndroid(String path) async {
@@ -644,12 +587,14 @@ class CompressionManager {
     _activeTempFile = null;
     _activeAssetId = null;
 
-    await ForegroundNotifier.stop();
-
-    if (!(_stopBarrier?.isCompleted ?? true)) {
-      _stopBarrier!.complete();
+    try {
+      await ForegroundNotifier.stop();
+    } finally {
+      if (!(_stopBarrier?.isCompleted ?? true)) {
+        _stopBarrier!.complete();
+      }
+      _stopBarrier = null;
     }
-    _stopBarrier = null;
     _log('Compression STOP (done or stopped)');
   }
 
@@ -688,8 +633,6 @@ class CompressionManager {
       final asset = await _provider.getVideo(id);
       if (asset == null) {
         _markAssetDone(job, id, fs.originalBytes);
-        final jobs = await _storage.loadJobs();
-        await _storage.saveJobs(jobs);
         continue;
       }
       return asset;

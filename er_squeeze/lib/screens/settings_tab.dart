@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -368,6 +369,16 @@ class _SettingsTabState extends State<SettingsTab> {
 
   Future<void> _onStartStopPressed() async {
     if (_isLocked) {
+      try {
+        await _manager.stopAndWait();
+      } on TimeoutException {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Finishing the current operation. Try stopping again.'),
+          ));
+        }
+        return;
+      }
       _selectedAlbumIds.clear();
       _jobs.clear();
       await _storage.saveJobs({});
@@ -375,7 +386,6 @@ class _SettingsTabState extends State<SettingsTab> {
       _albums = [];
       if (mounted) setState(() {});
 
-      await _manager.stopAndWait();
       await _runInitialLoad();
       return;
     }
