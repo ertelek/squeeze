@@ -83,6 +83,7 @@ class StorageService {
     bool? keepOriginal,
     List<String>? selectedFolders,
     bool? manualPause,
+    bool? runRequested,
   }) =>
       _mutate((data) {
         final options = Map<String, dynamic>.from(data['options'] ?? {});
@@ -90,6 +91,7 @@ class StorageService {
         if (keepOriginal != null) options['keepOriginal'] = keepOriginal;
         if (selectedFolders != null) options['selectedFolders'] = selectedFolders;
         if (manualPause != null) options['manualPause'] = manualPause;
+        if (runRequested != null) options['runRequested'] = runRequested;
         data['options'] = options;
       });
 

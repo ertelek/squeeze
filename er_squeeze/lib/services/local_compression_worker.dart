@@ -9,6 +9,7 @@ import 'package:photo_manager/photo_manager.dart';
 import '../models/folder_job.dart';
 import '../models/job_status.dart';
 import '../models/trash_item.dart';
+import '../models/video_job.dart';
 import '../providers/local_storage_provider.dart';
 import '../providers/storage_provider.dart';
 import '../services/foreground_notifier.dart';
@@ -17,6 +18,7 @@ import '../services/video_processor.dart';
 import 'storage_space_helper.dart';
 import 'file_integrity.dart';
 import 'resource_guard.dart';
+import 'video_job_repository.dart';
 
 /// Coordinates scanning video albums via MediaStore (photo_manager),
 /// re-encoding videos, progress accounting, and foreground notifications.
@@ -32,6 +34,7 @@ class LocalCompressionWorker {
   bool _isPausedFlag = false;
   bool _cancelRequested = false;
   bool _destroying = false;
+  bool _finishing = false;
   bool _failed = false;
   bool _pauseRequested = false;
   bool _stopRequested = false;
@@ -89,6 +92,7 @@ class LocalCompressionWorker {
     final folderIds = folders.map((folder) => folder.id).toSet();
 
     final videoProcessor = VideoProcessor();
+    final repository = await VideoJobRepository.open();
 
     for (final entry in jobs.entries) {
       if (!_isRunningFlag) break;
@@ -176,6 +180,46 @@ class LocalCompressionWorker {
         if (!await _waitForResources(inputBytes)) continue;
         final sourceDigest = await FileIntegrity.digest(file);
         if (!_isRunningFlag || _isPausedFlag) continue;
+        final key = VideoJobKey(
+          source: asset.source,
+          videoId: asset.id,
+          revision: sourceDigest,
+        );
+        final initial = VideoJob(
+          key: key,
+          name: asset.name,
+          originalBytes: inputBytes,
+        );
+        await repository.enqueue(initial);
+        var record = (await repository.find(key)) ?? initial;
+
+        // A saved copy from an earlier interrupted or completed run is reused
+        // only after its content is verified, never from a legacy done flag.
+        if (keepOriginal &&
+            (record.stage == VideoJobStage.completed ||
+                record.stage == VideoJobStage.verifying) &&
+            record.remoteOutputId != null &&
+            record.remoteOutputId != asset.id &&
+            record.outputSha256 != null &&
+            record.compressedBytes != null) {
+          final saved = await AssetEntity.fromId(record.remoteOutputId!);
+          final savedFile = await saved?.file;
+          if (savedFile != null && await FileIntegrity.matches(
+              savedFile, record.compressedBytes!, record.outputSha256!)) {
+            await repository.saveCheckpoint(record.checkpoint(
+              VideoJobStage.completed,
+              compressedBytes: record.compressedBytes,
+              remoteOutputId: record.remoteOutputId,
+              outputSha256: record.outputSha256,
+            ));
+            _markAssetDone(job, asset.id, inputBytes);
+            await _storage.saveJobs(jobs);
+            continue;
+          }
+        }
+        if (!_isRunningFlag || _isPausedFlag) continue;
+        record = record.checkpoint(VideoJobStage.encoding, newAttempt: true);
+        await repository.saveCheckpoint(record);
         _cancelRequested = false;
 
         // Encode into private storage, preserving container/extension.
@@ -227,8 +271,8 @@ class LocalCompressionWorker {
             (rc != null && rc.isValueCancel());
 
         if (interrupted) {
-          // Best-effort: delete partial temp output so pause doesn't leak storage.
           await videoProcessor.discardTemp(handle.tempFile);
+          await repository.saveCheckpoint(record.checkpoint(VideoJobStage.waiting));
 
           // Clear active tracking
           _activeFfmpegSessionId = null;
@@ -244,6 +288,7 @@ class LocalCompressionWorker {
         if (rc != null && rc.isValueSuccess()) {
           final originalSize = await videoProcessor.safeLength(file);
           final compressedSize = await videoProcessor.safeLength(handle.tempFile);
+          await repository.saveCheckpoint(record.checkpoint(VideoJobStage.validating));
 
           // ✅ If output is not smaller: discard and keep original
           final smaller =
@@ -251,6 +296,7 @@ class LocalCompressionWorker {
               await FileIntegrity.matches(file, originalSize, sourceDigest);
           if (!smaller) {
             await videoProcessor.discardTemp(handle.tempFile);
+            await repository.saveCheckpoint(record.checkpoint(VideoJobStage.skipped));
             _markAssetDone(job, asset.id, originalSize);
             await _storage.saveJobs(jobs);
 
@@ -260,6 +306,7 @@ class LocalCompressionWorker {
 
           if (!_isRunningFlag || _isPausedFlag || _cancelRequested) {
             await videoProcessor.discardTemp(handle.tempFile);
+            await repository.saveCheckpoint(record.checkpoint(VideoJobStage.waiting));
             _activeFfmpegSessionId = null;
             continue;
           }
@@ -277,6 +324,12 @@ class LocalCompressionWorker {
               outputSha256: await FileIntegrity.digest(handle.tempFile),
             );
             await _storage.addTrashItem(item);
+            await repository.saveCheckpoint(record.checkpoint(
+              VideoJobStage.awaitingReplacement,
+              compressedBytes: compressedSize,
+              stagedOutputPath: handle.tempFile.path,
+              outputSha256: item.outputSha256,
+            ));
             job.compressedPaths.add(handle.tempFile.path);
           } else {
             // Use the media library to publish under scoped storage.
@@ -291,11 +344,27 @@ class LocalCompressionWorker {
               title: '$stem$safeSuffix${handle.ext}',
               relativePath: Platform.isAndroid ? entity?.relativePath : null,
             );
-            final savedFile = await copy?.file;
-            if (copy == null || copy.id == asset.id || savedFile == null ||
+            if (copy == null || copy.id == asset.id) {
+              throw StateError('The compressed copy could not be saved');
+            }
+            await repository.saveCheckpoint(record.checkpoint(
+              VideoJobStage.verifying,
+              compressedBytes: compressedSize,
+              stagedOutputPath: handle.tempFile.path,
+              remoteOutputId: copy.id,
+              outputSha256: digest,
+            ));
+            final savedFile = await copy.file;
+            if (savedFile == null ||
                 !await FileIntegrity.matches(savedFile, compressedSize, digest)) {
               throw StateError('The compressed copy could not be verified');
             }
+            await repository.saveCheckpoint(record.checkpoint(
+              VideoJobStage.completed,
+              compressedBytes: compressedSize,
+              remoteOutputId: copy.id,
+              outputSha256: digest,
+            ));
             job.compressedPaths.add(savedFile.path);
             await videoProcessor.discardTemp(handle.tempFile);
           }
@@ -320,13 +389,9 @@ class LocalCompressionWorker {
           }
         } else {
           // Error (non-cancel): record logs and mark asset to avoid infinite loop.
-          try {
-            job.errorMessage = 'Video encoding failed';
-          } catch (e) {
-            job.errorMessage = e.toString();
-          }
-
+          job.errorMessage = 'Video encoding failed';
           await videoProcessor.discardTemp(handle.tempFile);
+          await repository.saveCheckpoint(record.checkpoint(VideoJobStage.failed));
 
           // Mark done so we don't spin forever on a bad asset.
           _markAssetDone(job, asset.id, 0);
@@ -389,7 +454,7 @@ class LocalCompressionWorker {
     _cancelRequested = true;
     // Keep an explicit stop from being auto-resumed if the UI is killed
     // before it finishes clearing the selected jobs.
-    await _storage.saveOptions(manualPause: true);
+    await _storage.saveOptions(manualPause: true, runRequested: false);
     reportState();
   }
 
@@ -403,6 +468,11 @@ class LocalCompressionWorker {
     if (id != null) {
       try {
         await FFmpegKit.cancel(id);
+      } catch (_) {}
+    }
+    if (!_finishing) {
+      try {
+        await _stopBarrier?.future.timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
   }
@@ -464,8 +534,15 @@ class LocalCompressionWorker {
   }
 
   Future<void> _finish() async {
+    _finishing = true;
     try {
       if (!_destroying) {
+        if (!_stopRequested) {
+          await _storage.saveOptions(
+            manualPause: _failed,
+            runRequested: false,
+          );
+        }
         final pending = await _storage.loadTrashValidated();
         final title = _failed
             ? 'Compression interrupted'

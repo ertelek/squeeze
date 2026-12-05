@@ -37,14 +37,14 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _autoResumeIfNeeded() async {
     await _mgr.syncServiceState();
     final jobs = await _storage.loadJobs();
-    final anyInProgress =
-        jobs.values.any((j) => j.status == JobStatus.inProgress);
-    if (anyInProgress && !_mgr.isRunning) {
-      final options = await _storage.loadOptions();
+    final options = await _storage.loadOptions();
+    final pending = jobs.values.any((j) => j.status != JobStatus.completed);
+    final interrupted = jobs.values.any((j) => j.status == JobStatus.inProgress);
+    if (pending && !_mgr.isRunning) {
       if (options['manualPause'] == true) {
         _mgr.restorePaused();
         if (mounted) setState(() {});
-      } else {
+      } else if (interrupted || options['runRequested'] == true) {
         // ignore: unawaited_futures
         _mgr.start();
       }

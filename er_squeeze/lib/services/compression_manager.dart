@@ -59,6 +59,11 @@ class CompressionManager {
     try {
       await future;
     } catch (_) {
+      // Do not write to the journal if the service actually started.
+      if (Platform.isAndroid && !await FlutterForegroundTask.isRunningService) {
+        await _storage.saveOptions(manualPause: true, runRequested: false);
+        _paused = true;
+      }
       _toast('Could not start compression. Please try again.');
     } finally {
       _starting = null;
@@ -91,7 +96,7 @@ class CompressionManager {
     }
     await Permission.notification.request();
     // Complete UI writes before starting the service's exclusive writer.
-    await _storage.saveOptions(manualPause: false);
+    await _storage.saveOptions(manualPause: false, runRequested: true);
     _paused = false;
     _waitingReason = null;
     await ForegroundNotifier.init();
@@ -131,7 +136,7 @@ class CompressionManager {
     _stopping = true;
     try {
       await _waitForStop('pause', const Duration(seconds: 30));
-      await _storage.saveOptions(manualPause: true);
+      await _storage.saveOptions(manualPause: true, runRequested: false);
       _paused = true;
     } on TimeoutException {
       _toast('Finishing the current operation before pausing.');
@@ -154,7 +159,7 @@ class CompressionManager {
     _stopping = true;
     try {
       await _waitForStop('stop', timeout);
-      await _storage.saveOptions(manualPause: true);
+      await _storage.saveOptions(manualPause: true, runRequested: false);
       _paused = false;
     } finally {
       _stopping = false;

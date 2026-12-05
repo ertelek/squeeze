@@ -389,7 +389,7 @@ class _SettingsTabState extends State<SettingsTab> {
       _selectedAlbumIds.clear();
       _jobs.clear();
       await _storage.saveJobs({});
-      await _storage.saveOptions(selectedFolders: [], manualPause: false);
+      await _storage.saveOptions(selectedFolders: [], manualPause: false, runRequested: false);
       _albums = [];
       if (mounted) setState(() {});
 
