@@ -9,7 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/cloud_account.dart';
 import '../models/video_job.dart';
 import '../providers/cloud_storage_provider.dart';
-import '../providers/google_drive_provider.dart';
+import '../providers/cloud_provider_registry.dart';
 import 'file_integrity.dart';
 import 'foreground_notifier.dart';
 import 'google_drive_auth.dart';
@@ -29,6 +29,7 @@ class CloudCompressionWorker {
   bool _finishing = false;
   String? _message;
   String? _current;
+  String _providerName = 'Cloud storage';
   int? _session;
   CloudStorageProvider? _provider;
   int _completed = 0;
@@ -37,7 +38,7 @@ class CloudCompressionWorker {
   void reportState() {
     FlutterForegroundTask.sendDataToMain({
       'paused': _paused,
-      'waitingReason': _message,
+      'waitingReason': _finishing ? null : _message,
       'cloud': true,
       'currentVideo': _current,
       'completed': _completed,
@@ -82,10 +83,8 @@ class CloudCompressionWorker {
       if (raw is! Map) throw const CloudTransferException('Choose a cloud folder');
       final selection = CloudSelection.fromMap(Map<String, dynamic>.from(raw));
       final account = selection.account;
-      if (account.source.provider != GoogleDriveProvider.providerId) {
-        throw const CloudTransferException('Storage provider unavailable');
-      }
-      final provider = await GoogleDriveProvider.connect(account: account);
+      _providerName = CloudProviderRegistry.name(account.source.provider);
+      final provider = await CloudProviderRegistry.connect(account);
       _provider = provider;
       _checkCancelled();
       final base = await getTemporaryDirectory();
@@ -102,7 +101,7 @@ class CloudCompressionWorker {
         await for (final video in provider.videosInFolder(folder)) {
           _checkCancelled();
           _current = video.name;
-          await _notify('Squeezing Google Drive', video.name);
+          await _notify('Squeezing $_providerName', video.name);
           await _process(provider, repository, video, scratch);
         }
         _checkCancelled();
@@ -112,7 +111,7 @@ class CloudCompressionWorker {
       _message = '$_completed copies saved · $_skipped skipped';
     } on CloudAuthorizationRequired {
       failed = true;
-      _message = 'Reconnect Google Drive to continue';
+      _message = 'Reconnect $_providerName to continue';
     } on CloudCancelled {
       // The persisted selection and checkpoints remain available.
     } on CloudTransferException catch (error) {
@@ -135,7 +134,7 @@ class CloudCompressionWorker {
             cloudMessage: _message ?? '',
           );
           await _notify(
-            failed ? 'Google Drive needs attention' : _cancelled ? 'Compression paused' : 'Google Drive finished',
+            failed ? '$_providerName needs attention' : _cancelled ? 'Compression paused' : '$_providerName finished',
             _message ?? '$_completed copies saved · $_skipped skipped',
           );
         } finally {
@@ -154,7 +153,7 @@ class CloudCompressionWorker {
           ? 'Waiting for enough free storage'
           : reason;
       if (_message == null && !_guard.needsIdleConfirmation) return;
-      if (_message != null) await _notify('Squeezing Google Drive', _message!);
+      if (_message != null) await _notify('Squeezing $_providerName', _message!);
       await Future<void>.delayed(const Duration(seconds: 5));
     }
   }
@@ -246,7 +245,7 @@ class CloudCompressionWorker {
                     ? 'Waiting for enough free storage' : null);
             if (_message != null) {
               interrupted = true;
-              await _notify('Squeezing Google Drive', _message!);
+              await _notify('Squeezing $_providerName', _message!);
             }
           }
           if ((_cancelled || interrupted) && !sent && _session != null) {

@@ -264,7 +264,7 @@ class GoogleDriveProvider implements CloudStorageProvider {
       _fields,
     )) {
       final video = _parse(entry);
-      if (video != null && !video.isSqueezed &&
+      if (video != null && !video.isSqueezed && entry['ownedByMe'] == true &&
           (entry['capabilities'] as Map?)?['canDownload'] == true) yield video;
     }
   }

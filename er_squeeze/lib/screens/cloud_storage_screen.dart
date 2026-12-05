@@ -158,7 +158,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       builder: (context) => AlertDialog(
         title: Text('Squeeze ${folder!.name}?'),
         content: const Text(
-          'Videos in this folder and its subfolders will be compressed on your phone. '
+          'Videos you own in this folder and its subfolders will be compressed on your phone. '
           'Smaller verified copies will be saved next to the originals in Drive. '
           'Originals are kept; storage is not reclaimed until you review and remove them. '
           'Downloads and uploads may use mobile data.',
