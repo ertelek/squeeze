@@ -142,25 +142,33 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
   });
 
   Future<void> _browse(CloudAccount account) => _action(() async {
-    final provider = await GoogleDriveProvider.connect(account: account, interactive: true);
-    StorageFolder? folder;
-    try {
-      if (!mounted) return;
-      folder = await Navigator.of(context).push<StorageFolder>(
-        MaterialPageRoute(builder: (_) => _FolderPicker(provider: provider)),
-      );
-    } finally {
-      provider.close();
+    final ids = await GoogleDriveProvider.pickVideos(account);
+    if (ids.isEmpty || !mounted) return;
+    StorageFolder? destination;
+    final chooseFolder = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Where to save compressed videos?'),
+        content: const Text('Save to My Drive or choose a destination folder.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('My Drive')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Choose folder')),
+        ],
+      ),
+    );
+    if (chooseFolder == null || !mounted) return;
+    if (chooseFolder) {
+      destination = await GoogleDriveProvider.pickOutputFolder(account);
+      if (destination == null || !mounted) return;
     }
-    if (folder == null || !mounted) return;
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('Squeeze ${folder!.name}?'),
-        content: const Text(
-          'Videos you own in this folder and its subfolders will be compressed on your phone. '
-          'Smaller verified copies will be saved next to the originals in Drive. '
-          'Originals are kept; storage is not reclaimed until you review and remove them. '
+        title: Text('Squeeze ${ids.length} selected videos?'),
+        content: Text(
+          'Selected videos you own will be compressed on your phone. '
+          'Smaller verified copies will be saved in ${destination?.name ?? 'My Drive'}. '
+          'Originals are kept until you review and remove them. '
           'Downloads and uploads may use mobile data.',
         ),
         actions: [
@@ -170,7 +178,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       ),
     );
     if (approved != true || !mounted) return;
-    await _manager.start(cloud: CloudSelection(account: account, folder: folder));
+    await _manager.start(cloud: CloudSelection(account: account, fileIds: ids, outputFolder: destination));
     if (mounted && _manager.isRunning) {
       Navigator.pop(context);
       widget.onStarted?.call();
@@ -203,7 +211,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       body: _loading ? const Center(child: CircularProgressIndicator()) : ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Connect Google Drive to squeeze videos without keeping them on your phone.'),
+          const Text('Choose the videos you want to squeeze. Squeeze can only access files you share with it.'),
           const SizedBox(height: 12),
           if (_busy) const LinearProgressIndicator(),
           if (_error != null) Padding(
@@ -243,8 +251,8 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
                       width: double.infinity,
                       child: FilledButton.tonalIcon(
                         onPressed: locked ? null : () => _browse(account),
-                        icon: const Icon(Icons.folder_open),
-                        label: const Text('Choose folder'),
+                        icon: const Icon(Icons.video_library_outlined),
+                        label: const Text('Choose videos'),
                       ),
                     ),
                   ),
@@ -281,88 +289,3 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
   }
 }
 
-class _FolderPicker extends StatefulWidget {
-  const _FolderPicker({required this.provider});
-  final GoogleDriveProvider provider;
-
-  @override
-  State<_FolderPicker> createState() => _FolderPickerState();
-}
-
-class _FolderPickerState extends State<_FolderPicker> {
-  final List<StorageFolder> _path = [GoogleDriveProvider.root];
-  List<StorageFolder> _folders = [];
-  CloudQuota? _quota;
-  bool _loading = true;
-  String? _error;
-  int _request = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_load());
-    unawaited(_loadQuota());
-  }
-
-  Future<void> _loadQuota() async {
-    try {
-      final quota = await widget.provider.quota();
-      if (mounted) setState(() => _quota = quota);
-    } catch (_) {}
-  }
-
-  Future<void> _load() async {
-    final request = ++_request;
-    setState(() { _loading = true; _error = null; _folders = []; });
-    try {
-      final folders = await widget.provider.childFolders(_path.last.id);
-      if (mounted && request == _request) setState(() => _folders = folders);
-    } catch (_) {
-      if (mounted && request == _request) setState(() => _error = 'Could not load folders. Try again.');
-    } finally {
-      if (mounted && request == _request) setState(() => _loading = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Choose Drive folder')),
-    body: Column(
-      children: [
-        ListTile(
-          leading: IconButton(
-            tooltip: 'Parent folder',
-            onPressed: _path.length == 1 ? null : () { _path.removeLast(); unawaited(_load()); },
-            icon: const Icon(Icons.arrow_upward),
-          ),
-          title: Text(_path.map((folder) => folder.name).join(' / ')),
-          subtitle: _quota == null ? null : Text(
-            '${(_quota!.used / 1000000000).toStringAsFixed(1)} GB used'
-            '${_quota!.limit == null ? '' : ' of ${(_quota!.limit! / 1000000000).toStringAsFixed(1)} GB'}',
-          ),
-        ),
-        if (_loading) const LinearProgressIndicator(),
-        if (_error != null) ListTile(title: Text(_error!), trailing: IconButton(icon: const Icon(Icons.refresh), onPressed: _load)),
-        Expanded(child: ListView.builder(
-          itemCount: _folders.length,
-          itemBuilder: (_, index) => ListTile(
-            leading: const Icon(Icons.folder_outlined),
-            title: Text(_folders[index].name),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () { _path.add(_folders[index]); unawaited(_load()); },
-          ),
-        )),
-        SafeArea(
-          minimum: const EdgeInsets.all(16),
-          child: SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: _loading || _error != null ? null : () => Navigator.pop(context, _path.last),
-              child: const Text('Squeeze this folder'),
-            ),
-          ),
-        ),
-      ],
-    ),
-  );
-}

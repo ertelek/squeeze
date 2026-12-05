@@ -124,7 +124,6 @@ class GoogleDriveProvider implements CloudStorageProvider {
   GoogleDriveProvider(this.account, this._transport);
 
   static const providerId = 'google-drive';
-  static const root = StorageFolder(id: 'root', name: 'My Drive');
   static const _fields = 'id,name,mimeType,size,version,createdTime,parents,'
       'sha256Checksum,md5Checksum,appProperties,trashed,ownedByMe,capabilities(canDownload)';
   static const _chunk = 4 * 1024 * 1024;
@@ -135,9 +134,6 @@ class GoogleDriveProvider implements CloudStorageProvider {
 
   static Uri api(String path, [Map<String, String>? query]) =>
       Uri.https('www.googleapis.com', '/drive/v3/$path', query);
-
-  static String literal(String value) =>
-      "'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'";
 
   static Future<CloudAccount> identify(DriveTransport transport) async {
     final response = await transport.request('GET', api('about', {'fields': 'user(permissionId,emailAddress,displayName)'}));
@@ -194,46 +190,6 @@ class GoogleDriveProvider implements CloudStorageProvider {
     throw CloudTransferException('Google Drive request failed (${response.status})', status: response.status);
   }
 
-  Stream<Map<String, dynamic>> _list(String query, String fields) async* {
-    String? page;
-    final seen = <String>{};
-    do {
-      final response = await _transport.request('GET', api('files', {
-        'q': query,
-        'spaces': 'drive',
-        'corpora': 'user',
-        'pageSize': '100',
-        'fields': 'nextPageToken,incompleteSearch,files($fields)',
-        if (page != null) 'pageToken': page,
-      }));
-      _require(response);
-      final data = response.json;
-      if (data['incompleteSearch'] == true) {
-        throw const CloudTransferException('Drive could not finish listing this folder');
-      }
-      for (final file in (data['files'] as List? ?? [])) {
-        yield Map<String, dynamic>.from(file as Map);
-      }
-      page = data['nextPageToken'] as String?;
-      if (page != null && !seen.add(page)) {
-        throw const CloudTransferException('Drive repeated a listing page');
-      }
-    } while (page != null && page.isNotEmpty);
-  }
-
-  @override
-  Future<List<StorageFolder>> childFolders(String parentId) async {
-    final folders = <StorageFolder>[];
-    await for (final entry in _list(
-      '${literal(parentId)} in parents and trashed = false and mimeType = ${literal('application/vnd.google-apps.folder')}',
-      'id,name',
-    )) {
-      folders.add(StorageFolder(id: entry['id'] as String, name: entry['name'] as String));
-    }
-    folders.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    return folders;
-  }
-
   CloudVideo? _parse(Map<String, dynamic> data) {
     final mime = data['mimeType'] as String? ?? '';
     final version = data['version']?.toString();
@@ -257,15 +213,53 @@ class GoogleDriveProvider implements CloudStorageProvider {
     );
   }
 
+  /// Only metadata for the exact Picker-returned ID is requested.
   @override
-  Stream<CloudVideo> videosInFolder(String folderId) async* {
-    await for (final entry in _list(
-      '${literal(folderId)} in parents and trashed = false and mimeType contains ${literal('video/')}',
-      _fields,
-    )) {
-      final video = _parse(entry);
-      if (video != null && !video.isSqueezed && entry['ownedByMe'] == true &&
-          (entry['capabilities'] as Map?)?['canDownload'] == true) yield video;
+  Future<CloudVideo?> selectedVideo(String id) async {
+    final metadata = await _metadata(id);
+    if (metadata == null || metadata['ownedByMe'] != true ||
+        (metadata['capabilities'] as Map?)?['canDownload'] != true) return null;
+    final video = _parse(metadata);
+    return video == null || video.isSqueezed ? null : video;
+  }
+
+  static Future<List<String>> pickVideos(CloudAccount account) async {
+    final picked = await GoogleDriveAuth().pick(account.email);
+    if (picked == null) return [];
+    final transport = DriveTransport(picked.token);
+    try {
+      if ((await identify(transport)).source != account.source) {
+        throw const CloudAuthorizationRequired();
+      }
+      return picked.ids;
+    } finally {
+      transport.close();
+    }
+  }
+
+  static Future<StorageFolder?> pickOutputFolder(CloudAccount account) async {
+    final picked = await GoogleDriveAuth().pick(account.email, folder: true);
+    if (picked == null) return null;
+    final transport = DriveTransport(picked.token);
+    try {
+      if ((await identify(transport)).source != account.source) {
+        throw const CloudAuthorizationRequired();
+      }
+      if (picked.ids.length != 1) throw const CloudTransferException('Choose one destination folder');
+      final id = picked.ids.single;
+      final response = await transport.request('GET', api('files/${Uri.encodeComponent(id)}', {
+        'fields': 'id,name,mimeType,trashed,ownedByMe,capabilities(canAddChildren)',
+      }));
+      _require(response);
+      final data = response.json;
+      if (data['mimeType'] != 'application/vnd.google-apps.folder' ||
+          data['trashed'] == true || data['ownedByMe'] != true ||
+          (data['capabilities'] as Map?)?['canAddChildren'] != true) {
+        throw const CloudTransferException('Choose a writable folder you own');
+      }
+      return StorageFolder(id: id, name: data['name'] as String);
+    } finally {
+      transport.close();
     }
   }
 
@@ -339,6 +333,7 @@ class GoogleDriveProvider implements CloudStorageProvider {
     required String outputId,
     required File file,
     required IsCancelled cancelled,
+    String? outputFolderId,
   }) async {
     if (source.source != account.source || outputId == source.id) {
       throw const CloudTransferException('Invalid copy destination');
@@ -364,7 +359,8 @@ class GoogleDriveProvider implements CloudStorageProvider {
       body: utf8.encode(jsonEncode({
         'id': outputId,
         'name': copyName(source.name),
-        'parents': [source.parentId],
+        // drive.file does not grant access to the original parent folder.
+        if (outputFolderId != null) 'parents': [outputFolderId],
         'mimeType': source.mimeType,
         'appProperties': {'squeezeOutput': 'true'},
       })),

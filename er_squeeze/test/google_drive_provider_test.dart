@@ -53,16 +53,29 @@ void main() {
     expect(GoogleDriveProvider.copyName('Holiday.mp4'), 'Holiday_squeezed.mp4');
   });
 
-  test('folder discovery follows page tokens', () async {
+  test('selected video loads only its exact file metadata', () async {
     final transport = FakeTransport([
-      ok({'nextPageToken': 'next', 'files': [{'id': 'a', 'name': 'First'}]}),
-      ok({'files': [{'id': 'b', 'name': 'Second'}]}),
+      ok({'id': 'selected', 'name': 'First.mp4', 'mimeType': 'video/mp4',
+        'version': '1', 'size': '100', 'parents': ['folder'],
+        'ownedByMe': true, 'capabilities': {'canDownload': true}}),
+      ok({'id': 'other', 'name': 'Other.mp4', 'mimeType': 'video/mp4',
+        'version': '1', 'size': '100', 'parents': ['folder'],
+        'ownedByMe': false, 'capabilities': {'canDownload': true}}),
     ]);
     addTearDown(transport.close);
     final provider = GoogleDriveProvider(account, transport);
-    final folders = await provider.childFolders('root');
-    expect(folders.map((f) => f.id), ['a', 'b']);
-    expect(transport.urls.last.queryParameters['pageToken'], 'next');
+    expect((await provider.selectedVideo('selected'))?.id, 'selected');
+    expect(await provider.selectedVideo('other'), isNull);
+    expect(transport.urls.map((uri) => uri.path), ['/drive/v3/files/selected', '/drive/v3/files/other']);
+  });
+
+  test('selection deduplicates IDs and legacy folders authorize no files', () {
+    final selection = CloudSelection(account: account, fileIds: ['a', 'b', 'a', '']);
+    expect(CloudSelection.fromMap(selection.toMap()).fileIds, ['a', 'b']);
+    expect(CloudSelection.fromMap({
+      'account': account.toMap(),
+      'folder': {'id': 'old', 'name': 'Old folder'},
+    }).fileIds, isEmpty);
   });
 
   test('changed source prevents starting an upload', () async {

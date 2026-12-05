@@ -24,7 +24,8 @@ internal class GoogleDriveAuthorization(
     private var binding: ActivityPluginBinding? = null
     private var pending: MethodChannel.Result? = null
     private val requestCode = 7643
-    private val driveScope = "https://www.googleapis.com/auth/drive"
+    private val driveScope = "https://www.googleapis.com/auth/drive.file"
+    private var picking = false
 
     init {
         channel.setMethodCallHandler { call, result ->
@@ -54,7 +55,7 @@ internal class GoogleDriveAuthorization(
                 }
                 return@setMethodCallHandler
             }
-            if (call.method != "authorize") {
+            if (call.method != "authorize" && call.method != "pick") {
                 result.notImplemented()
                 return@setMethodCallHandler
             }
@@ -62,7 +63,9 @@ internal class GoogleDriveAuthorization(
                 result.error("busy", "Authorization already in progress", null)
                 return@setMethodCallHandler
             }
-            val interactive = call.argument<Boolean>("interactive") == true
+            val pick = call.method == "pick"
+            val folder = call.argument<Boolean>("folder") == true
+            val interactive = pick || call.argument<Boolean>("interactive") == true
             val email = call.argument<String>("email")
             if (!interactive && email.isNullOrBlank()) {
                 result.error("reconnect", "Connect your Google account", null)
@@ -74,10 +77,23 @@ internal class GoogleDriveAuthorization(
             }
             val builder = AuthorizationRequest.builder()
                 .setRequestedScopes(listOf(Scope(driveScope)))
+                .setOptOutIncludingGrantedScopes(true)
             if (!email.isNullOrBlank()) builder.setAccount(Account(email, "com.google"))
-            if (interactive && email.isNullOrBlank()) {
+            if (pick) {
+                val types = if (folder) "application/vnd.google-apps.folder" else
+                    "video/mp4,video/quicktime,video/x-matroska,video/x-msvideo,video/webm," +
+                    "video/3gpp,video/3gpp2,video/mpeg,video/x-ms-wmv,video/x-m4v,video/mp2t," +
+                    "video/avi,video/mov,video/m4v,video/x-flv,video/ogg"
+                builder.setPrompt(AuthorizationRequest.Prompt.CONSENT or
+                    (if (email.isNullOrBlank()) AuthorizationRequest.Prompt.SELECT_ACCOUNT else 0))
+                    .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
+                    .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_MULTIPLE, if (folder) "false" else "true")
+                    .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, types)
+                    .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_ALLOW_FOLDER_SELECTION, if (folder) "true" else "false")
+            } else if (interactive && email.isNullOrBlank()) {
                 builder.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
             }
+            picking = pick
             pending = result
             try {
                 Identity.getAuthorizationClient(context).authorize(builder.build())
@@ -110,17 +126,26 @@ internal class GoogleDriveAuthorization(
     private fun finish(result: AuthorizationResult) {
         val token = result.accessToken
         if (token.isNullOrBlank() ||
-            !result.grantedScopes.contains(driveScope)) {
+            result.grantedScopes.toSet() != setOf(driveScope)) {
             fail("reconnect", "Google Drive permission is required")
             return
         }
-        pending?.success(token)
+        if (picking) {
+            val ids = result.tokenResponseParams?.getString("picked_file_ids")
+                ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
+                ?: emptyList()
+            pending?.success(mapOf("token" to token, "ids" to ids))
+        } else {
+            pending?.success(token)
+        }
         pending = null
+        picking = false
     }
 
     private fun fail(code: String, message: String) {
         pending?.error(code, message, null)
         pending = null
+        picking = false
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {

@@ -27,21 +27,32 @@ class CloudAccount {
 }
 
 class CloudSelection {
-  const CloudSelection({required this.account, required this.folder});
+  CloudSelection({
+    required this.account,
+    required Iterable<String> fileIds,
+    this.outputFolder,
+  }) : fileIds = List.unmodifiable(fileIds.where((id) => id.isNotEmpty).toSet());
 
   final CloudAccount account;
-  final StorageFolder folder;
+  final List<String> fileIds;
+  final StorageFolder? outputFolder;
 
   Map<String, dynamic> toMap() => {
         'account': account.toMap(),
-        'folder': {'id': folder.id, 'name': folder.name},
+        'fileIds': fileIds,
+        if (outputFolder != null)
+          'outputFolder': {'id': outputFolder!.id, 'name': outputFolder!.name},
       };
 
-  factory CloudSelection.fromMap(Map<String, dynamic> map) => CloudSelection(
-        account: CloudAccount.fromMap(Map<String, dynamic>.from(map['account'] as Map)),
-        folder: StorageFolder(
-          id: (map['folder'] as Map)['id'] as String,
-          name: (map['folder'] as Map)['name'] as String,
-        ),
-      );
+  factory CloudSelection.fromMap(Map<String, dynamic> map) {
+    final folder = map['outputFolder'];
+    return CloudSelection(
+      account: CloudAccount.fromMap(Map<String, dynamic>.from(map['account'] as Map)),
+      // Old folder-only selections never become a permission to scan.
+      fileIds: (map['fileIds'] as List? ?? []).whereType<String>(),
+      outputFolder: folder is Map
+          ? StorageFolder(id: folder['id'] as String, name: folder['name'] as String)
+          : null,
+    );
+  }
 }

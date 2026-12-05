@@ -80,8 +80,11 @@ class CloudCompressionWorker {
     try {
       final options = await _storage.loadOptions();
       final raw = options['cloudSelection'];
-      if (raw is! Map) throw const CloudTransferException('Choose a cloud folder');
+      if (raw is! Map) throw const CloudTransferException('Choose videos to squeeze');
       final selection = CloudSelection.fromMap(Map<String, dynamic>.from(raw));
+      if (selection.fileIds.isEmpty) {
+        throw const CloudTransferException('Choose videos again to grant file access');
+      }
       final account = selection.account;
       _providerName = CloudProviderRegistry.name(account.source.provider);
       final provider = await CloudProviderRegistry.connect(account);
@@ -92,20 +95,16 @@ class CloudCompressionWorker {
       if (await scratch.exists()) await scratch.delete(recursive: true);
       await scratch.create(recursive: true);
       final repository = await VideoJobRepository.open();
-      final visited = <String>{};
-      final folders = <String>[selection.folder.id];
-      while (folders.isNotEmpty) {
+      for (final id in selection.fileIds) {
         _checkCancelled();
-        final folder = folders.removeLast();
-        if (!visited.add(folder)) continue;
-        await for (final video in provider.videosInFolder(folder)) {
-          _checkCancelled();
-          _current = video.name;
-          await _notify('Squeezing $_providerName', video.name);
-          await _process(provider, repository, video, scratch);
+        final video = await provider.selectedVideo(id);
+        if (video == null) {
+          _skipped++;
+          continue;
         }
-        _checkCancelled();
-        folders.addAll((await provider.childFolders(folder)).map((f) => f.id));
+        _current = video.name;
+        await _notify('Squeezing $_providerName', video.name);
+        await _process(provider, repository, video, scratch, selection.outputFolder?.id);
       }
       _current = null;
       _message = '$_completed copies saved · $_skipped skipped';
@@ -163,6 +162,7 @@ class CloudCompressionWorker {
     VideoJobRepository repository,
     CloudVideo source,
     Directory scratch,
+    String? outputFolderId,
   ) async {
     final revision = source.revision;
     if (revision == null || revision.isEmpty) return;
@@ -194,7 +194,7 @@ class CloudCompressionWorker {
         return;
       }
       if (output != null && await FileIntegrity.matches(output, savedBytes, savedDigest)) {
-        await _upload(provider, repository, source, job, output, savedId, savedBytes, savedDigest);
+        await _upload(provider, repository, source, job, output, savedId, savedBytes, savedDigest, outputFolderId);
         _completed++;
         return;
       }
@@ -294,7 +294,7 @@ class CloudCompressionWorker {
         rethrow;
       }
       // Persist output identity and integrity before issuing the upload.
-      await _upload(provider, repository, source, job, compressed, outputId, bytes, digest);
+      await _upload(provider, repository, source, job, compressed, outputId, bytes, digest, outputFolderId);
       _completed++;
     } finally {
       await _processor.discardTemp(input);
@@ -310,6 +310,7 @@ class CloudCompressionWorker {
     String id,
     int bytes,
     String digest,
+    String? outputFolderId,
   ) async {
     final staged = job.checkpoint(
       VideoJobStage.uploading,
@@ -321,7 +322,7 @@ class CloudCompressionWorker {
     await repository.saveCheckpoint(staged);
     _checkCancelled();
     await _notify('Saving compressed copy', source.name);
-    await provider.uploadCopy(source: source, outputId: id, file: output, cancelled: () => _cancelled);
+    await provider.uploadCopy(source: source, outputId: id, file: output, cancelled: () => _cancelled, outputFolderId: outputFolderId);
     await repository.saveCheckpoint(staged.checkpoint(
       VideoJobStage.verifying,
       compressedBytes: bytes, stagedOutputPath: output.path, remoteOutputId: id, outputSha256: digest,

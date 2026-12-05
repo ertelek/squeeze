@@ -48,8 +48,7 @@ typedef IsCancelled = bool Function();
 /// Originals are never removed by this interface.
 abstract interface class CloudStorageProvider {
   CloudAccount get account;
-  Future<List<StorageFolder>> childFolders(String parentId);
-  Stream<CloudVideo> videosInFolder(String folderId);
+  Future<CloudVideo?> selectedVideo(String id);
   Future<CloudVideo?> video(String id);
   Future<CloudQuota> quota();
   Future<void> download(CloudVideo video, File destination, IsCancelled cancelled);
@@ -59,6 +58,7 @@ abstract interface class CloudStorageProvider {
     required String outputId,
     required File file,
     required IsCancelled cancelled,
+    String? outputFolderId,
   });
   Future<bool> verifyCopy(String id, int bytes, String sha256, File? local);
   void close();
