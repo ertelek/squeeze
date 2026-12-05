@@ -145,6 +145,18 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
     final ids = await GoogleDriveProvider.pickVideos(account);
     if (ids.isEmpty || !mounted) return;
     StorageFolder? destination;
+    CloudQuota? quota;
+    try {
+      final provider = await GoogleDriveProvider.connect(account: account);
+      try {
+        quota = await provider.quota();
+      } finally {
+        provider.close();
+      }
+    } catch (_) {
+      // Quota is informational; selection is still usable if unavailable.
+    }
+    if (!mounted) return;
     final chooseFolder = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -169,7 +181,8 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
           'Selected videos you own will be compressed on your phone. '
           'Smaller verified copies will be saved in ${destination?.name ?? 'My Drive'}. '
           'Originals are kept until you review and remove them. '
-          'Downloads and uploads may use mobile data.',
+          'Downloads and uploads may use mobile data.'
+          '${quota?.limit == null ? '' : '\n\nDrive storage: ${_size(quota!.used)} used of ${_size(quota!.limit!)}.'}',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
@@ -211,7 +224,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       body: _loading ? const Center(child: CircularProgressIndicator()) : ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Choose the videos you want to squeeze. Squeeze can only access files you share with it.'),
+          const Text('Choose the videos you want to squeeze. Squeeze can access selected files and the copies it creates.'),
           const SizedBox(height: 12),
           if (_busy) const LinearProgressIndicator(),
           if (_error != null) Padding(

@@ -11,6 +11,7 @@ class FakeTransport extends DriveTransport {
   final List<DriveResponse> replies;
   final List<Uri> urls = [];
   final List<String> methods = [];
+  final List<List<int>?> bodies = [];
 
   @override
   Future<DriveResponse> request(String method, Uri uri, {
@@ -20,6 +21,7 @@ class FakeTransport extends DriveTransport {
   }) async {
     urls.add(uri);
     methods.add(method);
+    bodies.add(body);
     if (replies.isEmpty) throw StateError('Unexpected request');
     return replies.removeAt(0);
   }
@@ -98,6 +100,34 @@ void main() {
       file: file, cancelled: () => false), throwsA(isA<CloudTransferException>()));
     expect(transport.methods, ['GET']);
   });
+
+  for (final destination in <String?>[null, 'picked-folder']) {
+    test('upload uses only the explicitly selected destination: $destination', () async {
+      final transport = FakeTransport([
+        ok({'id': 'source', 'name': 'Video.mp4', 'mimeType': 'video/mp4',
+          'version': '1', 'size': '100', 'parents': ['unshared-parent']}),
+        const DriveResponse(200, {'location': 'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'}, ''),
+        ok({'id': 'copy'}),
+      ]);
+      addTearDown(transport.close);
+      final provider = GoogleDriveProvider(account, transport);
+      final directory = await Directory.systemTemp.createTemp('drive_destination');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File('${directory.path}/video.mp4');
+      await file.writeAsBytes([1, 2, 3]);
+      final source = CloudVideo(
+        source: account.source, id: 'source', name: 'Video.mp4',
+        createdAt: DateTime.utc(2026), originalBytes: 100, revision: '1',
+        parentId: 'unshared-parent', mimeType: 'video/mp4',
+      );
+      await provider.uploadCopy(source: source, outputId: 'copy', file: file,
+        cancelled: () => false, outputFolderId: destination);
+      final metadata = jsonDecode(utf8.decode(transport.bodies[1]!)) as Map;
+      expect(metadata['parents'], destination == null ? null : [destination]);
+      expect(metadata['id'], 'copy');
+      expect(transport.methods, ['GET', 'POST', 'PUT']);
+    });
+  }
 
   test('verification rejects a wrong checksum or missing output marker', () async {
     final transport = FakeTransport([

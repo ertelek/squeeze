@@ -97,6 +97,7 @@ class CloudCompressionWorker {
       final repository = await VideoJobRepository.open();
       for (final id in selection.fileIds) {
         _checkCancelled();
+        _message = null;
         final video = await provider.selectedVideo(id);
         if (video == null) {
           _skipped++;
