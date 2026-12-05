@@ -35,12 +35,14 @@ class ForegroundNotifier {
 
   static Future<void> start(
       {required String title, required String text,
-       required Function callback}) async {
+       required Function callback, bool cloud = false}) async {
     if (!Platform.isAndroid) return;
     final result = await FlutterForegroundTask.startService(
       notificationTitle: title,
       notificationText: text,
       callback: callback,
+      serviceTypes: [ForegroundServiceType.mediaProcessing,
+        if (cloud) ForegroundServiceType.dataSync],
     );
     if (result is! ServiceRequestSuccess) {
       throw StateError('Foreground service could not start');

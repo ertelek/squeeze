@@ -84,6 +84,10 @@ class StorageService {
     List<String>? selectedFolders,
     bool? manualPause,
     bool? runRequested,
+    List<Map<String, dynamic>>? cloudAccounts,
+    Map<String, dynamic>? cloudSelection,
+    bool clearCloudSelection = false,
+    String? cloudMessage,
   }) =>
       _mutate((data) {
         final options = Map<String, dynamic>.from(data['options'] ?? {});
@@ -92,6 +96,10 @@ class StorageService {
         if (selectedFolders != null) options['selectedFolders'] = selectedFolders;
         if (manualPause != null) options['manualPause'] = manualPause;
         if (runRequested != null) options['runRequested'] = runRequested;
+        if (cloudAccounts != null) options['cloudAccounts'] = cloudAccounts;
+        if (clearCloudSelection) options.remove('cloudSelection');
+        if (cloudSelection != null) options['cloudSelection'] = cloudSelection;
+        if (cloudMessage != null) options['cloudMessage'] = cloudMessage;
         data['options'] = options;
       });
 

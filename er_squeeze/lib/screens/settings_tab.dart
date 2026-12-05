@@ -376,6 +376,7 @@ class _SettingsTabState extends State<SettingsTab> {
 
   Future<void> _onStartStopPressed() async {
     if (_isLocked) {
+      final wasCloud = _manager.isCloudRun;
       try {
         await _manager.stopAndWait();
       } on TimeoutException {
@@ -384,6 +385,10 @@ class _SettingsTabState extends State<SettingsTab> {
             content: Text('Finishing the current operation. Try stopping again.'),
           ));
         }
+        return;
+      }
+      if (wasCloud) {
+        if (mounted) setState(() {});
         return;
       }
       _selectedAlbumIds.clear();
@@ -439,7 +444,7 @@ class _SettingsTabState extends State<SettingsTab> {
     }
 
     // ignore: unawaited_futures
-    _manager.start();
+    _manager.start(local: true);
     widget.goToStatusTab?.call();
     if (mounted) setState(() {});
   }
