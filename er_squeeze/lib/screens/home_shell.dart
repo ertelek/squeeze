@@ -40,11 +40,14 @@ class _HomeShellState extends State<HomeShell> {
     final options = await _storage.loadOptions();
     final pending = jobs.values.any((j) => j.status != JobStatus.completed);
     final interrupted = jobs.values.any((j) => j.status == JobStatus.inProgress);
-    if (pending && !_mgr.isRunning) {
+    final cloudPending = options['cloudSelection'] is Map &&
+        (options['runRequested'] == true || options['manualPause'] == true);
+    if ((pending || cloudPending) && !_mgr.isRunning) {
       if (options['manualPause'] == true) {
         _mgr.restorePaused();
         if (mounted) setState(() {});
-      } else if (interrupted || options['runRequested'] == true) {
+      } else if ((options['cloudSelection'] is! Map && interrupted) ||
+          options['runRequested'] == true) {
         // ignore: unawaited_futures
         _mgr.start();
       }

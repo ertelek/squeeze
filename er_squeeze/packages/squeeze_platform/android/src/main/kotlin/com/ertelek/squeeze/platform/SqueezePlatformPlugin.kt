@@ -11,11 +11,14 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.os.health.SystemHealthManager
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 
 /** Application-context channels usable by either Flutter engine. */
-class SqueezePlatformPlugin : FlutterPlugin {
+class SqueezePlatformPlugin : FlutterPlugin, ActivityAware {
+    private var driveAuth: GoogleDriveAuthorization? = null
     private val channels = mutableListOf<MethodChannel>()
     private val main = Handler(Looper.getMainLooper())
     private var executor = Executors.newSingleThreadExecutor()
@@ -24,6 +27,7 @@ class SqueezePlatformPlugin : FlutterPlugin {
         if (executor.isShutdown) executor = Executors.newSingleThreadExecutor()
         val context = binding.applicationContext
         val messenger = binding.binaryMessenger
+        driveAuth = GoogleDriveAuthorization(context, messenger)
 
         channels += MethodChannel(messenger, "er_squeeze/device_resources").apply {
             setMethodCallHandler { call, result ->
@@ -103,7 +107,19 @@ class SqueezePlatformPlugin : FlutterPlugin {
         )
     }
 
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        driveAuth?.attach(binding)
+    }
+
+    override fun onDetachedFromActivityForConfigChanges() { driveAuth?.detach() }
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        driveAuth?.attach(binding)
+    }
+    override fun onDetachedFromActivity() { driveAuth?.detach() }
+
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        driveAuth?.close()
+        driveAuth = null
         channels.forEach { it.setMethodCallHandler(null) }
         channels.clear()
         executor.shutdownNow()
