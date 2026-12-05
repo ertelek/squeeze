@@ -39,7 +39,7 @@ class TrashItem {
     this.replacementAssetId,
   });
 
-  TrashItem withReplacement(String id) => TrashItem(
+  TrashItem withReplacement(String id, String digest) => TrashItem(
         originalPath: originalPath,
         trashedPath: trashedPath,
         bytes: bytes,
@@ -48,7 +48,7 @@ class TrashItem {
         trashedAt: trashedAt,
         assetId: assetId,
         sourceSha256: sourceSha256,
-        outputSha256: outputSha256,
+        outputSha256: digest,
         replacementAssetId: id,
       );
 

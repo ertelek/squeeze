@@ -19,7 +19,7 @@ dependencies:
   path: ^1.9.1
   crypto: ^3.0.6
   fluttertoast: ^9.0.0
-  flutter_foreground_task: ^9.1.0
+  flutter_foreground_task: ^9.2.2
   ffmpeg_kit_flutter_new: ^3.2.0
   package_info_plus: ^9.0.0
   url_launcher: ^6.3.2

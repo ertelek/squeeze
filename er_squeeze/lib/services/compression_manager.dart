@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:flutter/services.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
@@ -33,10 +32,6 @@ class CompressionManager {
   final DeviceResourceMonitor _resourceMonitor = DeviceResourceMonitor();
   String? _waitingReason;
 
-  // ✅ MediaScanner channel (Android only)
-  static const MethodChannel _mediaScannerChannel =
-      MethodChannel('er_squeeze/media_scanner');
-
   bool _isRunningFlag = false;
   bool _isPausedFlag = false;
   bool _cancelRequested = false;
@@ -44,9 +39,6 @@ class CompressionManager {
   int? _activeFfmpegSessionId;
   Completer<void>? _stopBarrier;
 
-  // ✅ Track current encode so pause/stop can clean up correctly.
-  File? _activeTempFile;
-  String? _activeAssetId; // informational + debugging (and future use)
 
   bool get isRunning => _stopBarrier != null;
   bool get isPaused => _isPausedFlag;
@@ -222,10 +214,8 @@ class CompressionManager {
           targetCrf: 23,
         );
 
-        // ✅ Track active session + temp file so pause can clean it up.
+        // Track the session for cooperative cancellation.
         _activeFfmpegSessionId = await handle.session.getSessionId();
-        _activeTempFile = handle.tempFile;
-        _activeAssetId = asset.id;
 
         // Only the owning loop removes output, after FFmpeg has stopped.
         var cancellationSent = false;
@@ -234,7 +224,11 @@ class CompressionManager {
           if (monitorClock.elapsed >= const Duration(seconds: 5)) {
             monitorClock.reset();
             final sample = await _resourceMonitor.sample();
-            final reason = _resourceGuard.observe(sample, encoding: true);
+            final reason = _resourceGuard.observe(sample, encoding: true) ??
+                ((sample.availableStorage ?? (64 * 1024 * 1024)) <
+                        32 * 1024 * 1024
+                    ? 'Waiting for enough free storage'
+                    : null);
             if (reason != null) {
               _waitingReason = reason;
               _cancelRequested = true;
@@ -268,8 +262,6 @@ class CompressionManager {
 
           // Clear active tracking
           _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
 
           // If stop was requested, break out.
           if (!_isRunningFlag) break;
@@ -293,16 +285,12 @@ class CompressionManager {
             await _storage.saveJobs(jobs);
 
             _activeFfmpegSessionId = null;
-            _activeTempFile = null;
-            _activeAssetId = null;
             continue;
           }
 
           if (!_isRunningFlag || _isPausedFlag || _cancelRequested) {
             await videoProcessor.discardTemp(handle.tempFile);
             _activeFfmpegSessionId = null;
-            _activeTempFile = null;
-            _activeAssetId = null;
             continue;
           }
           if (!keepOriginal) {
@@ -321,29 +309,25 @@ class CompressionManager {
             await _storage.addTrashItem(item);
             job.compressedPaths.add(handle.tempFile.path);
           } else {
-            // Keep-original semantics: create a separate output next to the source.
-            final srcExt = handle.ext;
+            // Use the media library to publish under scoped storage.
+            final entity = await AssetEntity.fromId(asset.id);
             final stem = p.basenameWithoutExtension(file.path);
-            final safeSuffix =
-                suffix.trim().isEmpty ? '_compressed' : suffix.trim();
-            final outPath = p.join(file.parent.path, '$stem$safeSuffix$srcExt');
-
-            // Avoid collisions
-            var finalOut = outPath;
-            int counter = 1;
-            while (await File(finalOut).exists()) {
-              finalOut =
-                  p.join(file.parent.path, '$stem$safeSuffix-$counter$srcExt');
-              counter++;
+            final safeSuffix = suffix.trim().isEmpty
+                ? '_compressed'
+                : suffix.trim().replaceAll('/', '_').replaceAll('\\', '_');
+            final digest = await FileIntegrity.digest(handle.tempFile);
+            final copy = await PhotoManager.editor.saveVideo(
+              handle.tempFile,
+              title: '$stem$safeSuffix${handle.ext}',
+              relativePath: Platform.isAndroid ? entity?.relativePath : null,
+            );
+            final savedFile = await copy?.file;
+            if (copy == null || copy.id == asset.id || savedFile == null ||
+                !await FileIntegrity.matches(savedFile, compressedSize, digest)) {
+              throw StateError('The compressed copy could not be verified');
             }
-
-            await handle.tempFile.copy(finalOut);
+            job.compressedPaths.add(savedFile.path);
             await videoProcessor.discardTemp(handle.tempFile);
-
-            // ✅ Make Gallery see it (best-effort)
-            await _scanFileIfAndroid(finalOut);
-
-            job.compressedPaths.add(finalOut);
           }
 
           _markAssetDone(job, asset.id, originalSize);
@@ -356,8 +340,6 @@ class CompressionManager {
 
           // Clear active tracking
           _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
 
           final isLast = _isLastAssetInJob(job, asset.id);
           if (!isLast) {
@@ -384,8 +366,6 @@ class CompressionManager {
 
           // Clear active tracking
           _activeFfmpegSessionId = null;
-          _activeTempFile = null;
-          _activeAssetId = null;
 
           if (_isPausedFlag) {
             while (_isPausedFlag && _isRunningFlag) {
@@ -506,9 +486,10 @@ class CompressionManager {
         relativePath: Platform.isAndroid ? source?.relativePath : null,
       );
       if (replacement == null || replacement.id == item.assetId) return;
-      item = item.withReplacement(replacement.id);
+      item = item.withReplacement(replacement.id, digest);
       await _storage.updateTrashItem(item);
     }
+    if (replacement.id == item.assetId) return;
     final savedFile = await replacement.file;
     if (savedFile == null ||
         !await FileIntegrity.matches(savedFile, item.compressedBytes, digest)) {
@@ -538,16 +519,6 @@ class CompressionManager {
     }
     await _storage.removeTrashItem(item);
     await VideoProcessor().discardTemp(staged);
-  }
-
-  Future<void> _scanFileIfAndroid(String path) async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _mediaScannerChannel.invokeMethod<void>('scanFile', {'path': path});
-    } catch (e) {
-      // Non-fatal: file exists; gallery may update later.
-      _log('Media scan failed for $path: $e');
-    }
   }
 
   void _log(String message) {
@@ -631,8 +602,6 @@ class CompressionManager {
     _isPausedFlag = false;
     _waitingReason = null;
     _activeFfmpegSessionId = null;
-    _activeTempFile = null;
-    _activeAssetId = null;
 
     try {
       await ForegroundNotifier.stop();
