@@ -39,8 +39,14 @@ class _HomeShellState extends State<HomeShell> {
     final anyInProgress =
         jobs.values.any((j) => j.status == JobStatus.inProgress);
     if (anyInProgress && !_mgr.isRunning) {
-      // ignore: unawaited_futures
-      _mgr.start();
+      final options = await _storage.loadOptions();
+      if (options['manualPause'] == true) {
+        _mgr.restorePaused();
+        if (mounted) setState(() {});
+      } else {
+        // ignore: unawaited_futures
+        _mgr.start();
+      }
     }
   }
 

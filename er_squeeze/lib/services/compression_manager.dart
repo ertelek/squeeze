@@ -18,6 +18,7 @@ import '../services/storage.dart';
 import '../services/video_processor.dart';
 import 'storage_space_helper.dart';
 import 'file_integrity.dart';
+import 'resource_guard.dart';
 
 /// Coordinates scanning video albums via MediaStore (photo_manager),
 /// re-encoding videos, progress accounting, and foreground notifications.
@@ -28,6 +29,9 @@ class CompressionManager {
 
   final StorageService _storage = StorageService();
   final StorageProvider _provider = LocalStorageProvider();
+  final ResourceGuard _resourceGuard = ResourceGuard();
+  final DeviceResourceMonitor _resourceMonitor = DeviceResourceMonitor();
+  String? _waitingReason;
 
   // ✅ MediaScanner channel (Android only)
   static const MethodChannel _mediaScannerChannel =
@@ -44,8 +48,13 @@ class CompressionManager {
   File? _activeTempFile;
   String? _activeAssetId; // informational + debugging (and future use)
 
-  bool get isRunning => _isRunningFlag;
+  bool get isRunning => _stopBarrier != null;
   bool get isPaused => _isPausedFlag;
+  String? get waitingReason => _waitingReason;
+
+  void restorePaused() {
+    if (_stopBarrier == null) _isPausedFlag = true;
+  }
 
   bool _isLastAssetInJob(FolderJob job, String assetId) {
     for (final entry in job.fileIndex.entries) {
@@ -75,6 +84,7 @@ class CompressionManager {
   }
 
   Future<void> _run() async {
+    await _storage.saveOptions(manualPause: false);
     await ForegroundNotifier.init();
     if (Platform.isAndroid) {
       await Permission.notification.request();
@@ -200,6 +210,8 @@ class CompressionManager {
           continue;
         }
         if (!_isRunningFlag || _isPausedFlag) continue;
+        final inputBytes = await videoProcessor.safeLength(file);
+        if (!await _waitForResources(inputBytes)) continue;
         final sourceDigest = await FileIntegrity.digest(file);
         if (!_isRunningFlag || _isPausedFlag) continue;
         _cancelRequested = false;
@@ -217,7 +229,18 @@ class CompressionManager {
 
         // Only the owning loop removes output, after FFmpeg has stopped.
         var cancellationSent = false;
+        final monitorClock = Stopwatch()..start();
         while (true) {
+          if (monitorClock.elapsed >= const Duration(seconds: 5)) {
+            monitorClock.reset();
+            final sample = await _resourceMonitor.sample();
+            final reason = _resourceGuard.observe(sample, encoding: true);
+            if (reason != null) {
+              _waitingReason = reason;
+              _cancelRequested = true;
+              await ForegroundNotifier.update(text: reason);
+            }
+          }
           if ((!_isRunningFlag || _isPausedFlag || _cancelRequested) &&
               !cancellationSent) {
             _cancelRequested = true;
@@ -388,6 +411,25 @@ class CompressionManager {
     job.processedBytes = job.mappedCompressedBytes;
   }
 
+  Future<bool> _waitForResources(int inputBytes) async {
+    while (_isRunningFlag && !_isPausedFlag) {
+      final sample = await _resourceMonitor.sample();
+      final reason = _resourceGuard.observe(sample, encoding: false);
+      final storageOkay = ResourceGuard.hasStagingSpace(sample, inputBytes);
+      _waitingReason = !storageOkay
+          ? 'Waiting for enough free storage'
+          : reason;
+      if (_waitingReason == null && !_resourceGuard.needsIdleConfirmation) {
+        return _isRunningFlag && !_isPausedFlag;
+      }
+      if (_waitingReason != null) {
+        await ForegroundNotifier.update(text: _waitingReason!);
+      }
+      await Future<void>.delayed(const Duration(seconds: 5));
+    }
+    return false;
+  }
+
   Future<void> pause() async {
     if (!_isRunningFlag) return;
     _isPausedFlag = true;
@@ -399,6 +441,10 @@ class CompressionManager {
   Future<void> resume() async {
     await _storage.saveOptions(manualPause: false);
     _isPausedFlag = false;
+    if (_stopBarrier == null) {
+      unawaited(start());
+      return;
+    }
     await ForegroundNotifier.update(text: 'Resumed');
   }
 
@@ -583,6 +629,7 @@ class CompressionManager {
 
     _isRunningFlag = false;
     _isPausedFlag = false;
+    _waitingReason = null;
     _activeFfmpegSessionId = null;
     _activeTempFile = null;
     _activeAssetId = null;

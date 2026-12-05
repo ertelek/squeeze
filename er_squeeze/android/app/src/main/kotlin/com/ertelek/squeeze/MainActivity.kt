@@ -1,6 +1,10 @@
 package com.ertelek.squeeze
 
+import android.app.ActivityManager
+import android.content.Context
 import android.media.MediaScannerConnection
+import android.os.PowerManager
+import android.os.health.SystemHealthManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
@@ -15,6 +19,47 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "er_squeeze/device_resources"
+        ).setMethodCallHandler { call, result ->
+            if (call.method != "sample") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            // CPU headroom can involve a synchronous system service call.
+            Thread {
+                try {
+                    val activity = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                    val memory = ActivityManager.MemoryInfo()
+                    activity.getMemoryInfo(memory)
+                    val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else null
+                    val cpu = if (Build.VERSION.SDK_INT >= 36) {
+                        try {
+                            getSystemService(SystemHealthManager::class.java)
+                                ?.getCpuHeadroom(null)
+                                ?.takeIf { it.isFinite() && it >= 0f && it <= 100f }
+                                ?.toDouble()
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else null
+                    val data = mapOf(
+                        "availableMemory" to memory.availMem,
+                        "memoryThreshold" to memory.threshold,
+                        "lowMemory" to memory.lowMemory,
+                        "thermalStatus" to thermal,
+                        "cpuHeadroom" to cpu,
+                        "availableStorage" to StatFs(filesDir.absolutePath).availableBytes
+                    )
+                    runOnUiThread { result.success(data) }
+                } catch (e: Exception) {
+                    runOnUiThread { result.error("ERR_RESOURCES", e.message, null) }
+                }
+            }.start()
+        }
 
         // Existing: free storage bytes
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_STORAGE_SPACE)

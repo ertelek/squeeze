@@ -230,6 +230,14 @@ class StatusTabState extends State<StatusTab> {
         child: ListView(
           padding: const EdgeInsets.all(12),
           children: [
+            if (_mgr.waitingReason != null && !_mgr.isPaused)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.hourglass_top),
+                  title: Text(_mgr.waitingReason!),
+                  subtitle: const Text('Squeeze will resume automatically.'),
+                ),
+              ),
             _buildStorageBanner(context),
             _buildOldFilesBanner(context),
             ..._jobs.values.map((job) {
