@@ -95,9 +95,7 @@ class CloudOAuth {
       final access = data['access_token'] as String?;
       final updated = data['refresh_token'] as String? ?? refresh;
       if (access == null || access.isEmpty || updated.isEmpty) throw const CloudAuthorizationRequired();
-      final token = CloudToken(access, updated);
-      await save(account, token);
-      return token;
+      return CloudToken(access, updated);
     } finally { client.close(force: true); }
   }
   static Future<void> forget(CloudAccount account) => _vault.delete(key: _key(account.source));

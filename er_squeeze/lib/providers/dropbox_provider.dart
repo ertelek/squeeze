@@ -51,6 +51,7 @@ class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProv
         final check = _transport(next.access);
         try {
           if ((await _identity(check)).source != identity.source) throw const CloudAuthorizationRequired();
+          await CloudOAuth.save(identity, next);
           return next.access;
         } finally { check.close(); }
       };
@@ -139,7 +140,7 @@ class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProv
     final key = sha256.convert(utf8.encode(source.id + ':' + source.revision!)).toString().substring(0, 16);
     final name = p.basenameWithoutExtension(source.name) + '_squeezed_' + key + p.extension(source.name);
     final parent = p.posix.dirname(source.path!);
-    return ((parent == '/' ? '' : parent) + '/' + name).toLowerCase();
+    return (parent == '/' ? '' : parent) + '/' + name;
   }
   Future<Map<String, dynamic>> _chunk(String route, Map<String,dynamic> args, List<int> bytes) async =>
     CloudHttp.require(await _http.request('POST', _api(route, content: true),
