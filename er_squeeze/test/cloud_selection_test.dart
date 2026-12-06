@@ -13,9 +13,10 @@ void main() {
   });
   test('session network consent and reviewed versions survive restart', () {
     final selection = CloudSelection(account: account, fileIds: ['x', 'x'],
-      allowMobileData: true, selectedVersions: {'x': 'v1'});
+      allowMobileData: true, replaceOriginal: true, selectedVersions: {'x': 'v1'});
     final restored = CloudSelection.fromMap(selection.toMap());
     expect(restored.allowMobileData, true);
+    expect(restored.replaceOriginal, true);
     expect(restored.fileIds, ['x']);
     expect(restored.selectedVersions, {'x': 'v1'});
   });
