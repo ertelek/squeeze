@@ -275,8 +275,9 @@ class CloudCompressionWorker {
       if (savedId != source.id && await provider.video(savedId) != null) {
         throw const CloudTransferException('An existing compressed copy needs review');
       }
-      if (savedId == source.id && provider is! RevisionReplacementProvider) {
-        throw const CloudTransferException('This replacement needs review');
+      if (savedId == source.id &&
+          (provider is! RevisionReplacementProvider || !replaceOriginal)) {
+        throw const CloudTransferException('Review the previous replacement before keeping copies.');
       }
       if (output != null && await FileIntegrity.matches(output, savedBytes, savedDigest)) {
         await _upload(provider, repository, source, job, output, savedId, savedBytes, savedDigest, outputFolderId);

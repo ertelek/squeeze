@@ -166,7 +166,15 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       if (ids == null || ids.isEmpty || !mounted) return;
       for (final id in ids) {
         final video = await provider.selectedVideo(id);
-        if (video != null && video.revision != null) videos.add(video);
+        if (video != null && video.revision != null && !_jobs.any((job) =>
+            job.key.source == account.source &&
+            ((job.key.videoId == video.id && job.key.revision == video.revision &&
+              (job.stage == VideoJobStage.completed || job.stage == VideoJobStage.skipped)) ||
+             (job.stage == VideoJobStage.completed &&
+              job.verifiedOutputFileId == video.id &&
+              job.verifiedOutputRevision == video.revision)))) {
+          videos.add(video);
+        }
       }
     } finally { provider.close(); }
     if (!mounted) return;
@@ -174,6 +182,24 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
     final download = videos.fold<int>(0, (total, video) => total + video.originalBytes);
     final wifi = await CloudNetworkGate.hasWifi();
     if (!mounted) return;
+    StorageFolder? destination;
+    if (isDrive) {
+      final chooseFolder = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Save copies to'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('My Drive')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Choose folder')),
+          ],
+        ),
+      );
+      if (chooseFolder == null || !mounted) return;
+      if (chooseFolder) {
+        destination = await GoogleDriveProvider.pickOutputFolder(account);
+        if (destination == null || !mounted) return;
+      }
+    }
     var replace = canReplace;
     final allowMobile = await showDialog<bool>(
       context: context,
@@ -210,24 +236,6 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       )),
     );
     if (allowMobile == null || !mounted) return;
-    StorageFolder? destination;
-    if (isDrive) {
-      final chooseFolder = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Save copies to'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('My Drive')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Choose folder')),
-          ],
-        ),
-      );
-      if (chooseFolder == null || !mounted) return;
-      if (chooseFolder) {
-        destination = await GoogleDriveProvider.pickOutputFolder(account);
-        if (destination == null || !mounted) return;
-      }
-    }
     await _manager.start(cloud: CloudSelection(
       account: account, fileIds: videos.map((v) => v.id),
       selectedVersions: {for (final v in videos) v.id: v.revision!},
