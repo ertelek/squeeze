@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/video_job.dart';
+import '../providers/storage_provider.dart';
 
 /// Small, versioned queue store for a single owning worker. All operations
 /// through this instance are serialized; the UI must not open another writer.
@@ -73,6 +74,13 @@ class VideoJobRepository {
         jobs[job.key] = job;
         await _write(jobs);
         return true;
+      });
+
+  /// Remove account-specific records only while no worker owns the queue.
+  Future<void> removeSource(StorageSourceId source) => _serialize(() async {
+        final jobs = await _read();
+        jobs.removeWhere((key, _) => key.source == source);
+        await _write(jobs);
       });
 
   /// A worker writes its checkpoint after completing a durable stage.

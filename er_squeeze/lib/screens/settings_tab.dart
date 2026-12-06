@@ -9,6 +9,7 @@ import '../models/folder_job.dart';
 import '../models/job_status.dart';
 import '../services/compression_manager.dart';
 import '../services/storage.dart';
+import 'cloud_storage_screen.dart';
 
 class _AlbumInfo {
   final String id;
@@ -376,6 +377,7 @@ class _SettingsTabState extends State<SettingsTab> {
 
   Future<void> _onStartStopPressed() async {
     if (_isLocked) {
+      final wasCloud = _manager.isCloudRun;
       try {
         await _manager.stopAndWait();
       } on TimeoutException {
@@ -384,6 +386,10 @@ class _SettingsTabState extends State<SettingsTab> {
             content: Text('Finishing the current operation. Try stopping again.'),
           ));
         }
+        return;
+      }
+      if (wasCloud) {
+        if (mounted) setState(() {});
         return;
       }
       _selectedAlbumIds.clear();
@@ -439,7 +445,7 @@ class _SettingsTabState extends State<SettingsTab> {
     }
 
     // ignore: unawaited_futures
-    _manager.start();
+    _manager.start(local: true);
     widget.goToStatusTab?.call();
     if (mounted) setState(() {});
   }
@@ -546,6 +552,17 @@ class _SettingsTabState extends State<SettingsTab> {
       body: ListView(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         children: [
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.cloud_outlined),
+              title: const Text('Cloud storage'),
+              subtitle: const Text('Connect Google Drive'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push<void>(MaterialPageRoute(
+                builder: (_) => CloudStorageScreen(onStarted: widget.goToStatusTab),
+              )),
+            ),
+          ),
           _buildOldFilesBanner(context),
           Padding(
             padding: const EdgeInsets.only(bottom: 8),

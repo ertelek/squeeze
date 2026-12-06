@@ -6,6 +6,8 @@ import 'package:fluttertoast/fluttertoast.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../models/cloud_account.dart';
+import 'cloud_compression_task.dart';
 import 'compression_task.dart';
 import 'foreground_notifier.dart';
 import 'local_replacement_service.dart';
@@ -28,6 +30,10 @@ class CompressionManager {
   bool _clearing = false;
   Future<void>? _starting;
   String? _waitingReason;
+  bool _cloud = false;
+  bool get isCloudRun => _cloud;
+  String? _currentVideo;
+  String? get currentVideo => _currentVideo;
 
   bool get isRunning => _running || _starting != null || _stopping || _clearing;
   bool get isPaused => _paused;
@@ -39,22 +45,28 @@ class CompressionManager {
     if (data is! Map) return;
     if (!_stopping) _paused = data['paused'] == true;
     _waitingReason = data['waitingReason'] as String?;
+    _cloud = data['cloud'] == true;
+    _currentVideo = data['currentVideo'] as String?;
   }
 
   Future<void> syncServiceState() async {
     if (!Platform.isAndroid || _starting != null || _stopping) return;
     _running = await FlutterForegroundTask.isRunningService;
     if (_running) {
+      _cloud = (await _storage.loadOptions())['cloudSelection'] is Map;
       FlutterForegroundTask.sendDataToTask('status');
     } else {
-      _paused = (await _storage.loadOptions())['manualPause'] == true;
+      final options = await _storage.loadOptions();
+      _paused = options['manualPause'] == true;
+      _cloud = options['cloudSelection'] is Map;
       _waitingReason = null;
+      _currentVideo = null;
     }
   }
 
-  Future<void> start() async {
+  Future<void> start({CloudSelection? cloud, bool local = false}) async {
     if (_starting != null || _stopping || _clearing) return;
-    final future = _start();
+    final future = _start(cloud: cloud, local: local);
     _starting = future;
     try {
       await future;
@@ -70,7 +82,7 @@ class CompressionManager {
     }
   }
 
-  Future<void> _start() async {
+  Future<void> _start({CloudSelection? cloud, required bool local}) async {
     if (!Platform.isAndroid) {
       _toast('Background compression is available on Android.');
       return;
@@ -80,6 +92,12 @@ class CompressionManager {
       return;
     }
 
+    final options = await _storage.loadOptions();
+    final saved = options['cloudSelection'];
+    final selection = local ? null : cloud ?? (saved is Map
+        ? CloudSelection.fromMap(Map<String, dynamic>.from(saved)) : null);
+    _cloud = selection != null;
+    if (!_cloud) {
     final permission = await PhotoManager.requestPermissionExtend(
       requestOption: const PermissionRequestOption(
         iosAccessLevel: IosAccessLevel.readWrite,
@@ -94,16 +112,22 @@ class CompressionManager {
       _toast('Please allow full video access to start compression.');
       return;
     }
+    }
     await Permission.notification.request();
     // Complete UI writes before starting the service's exclusive writer.
-    await _storage.saveOptions(manualPause: false, runRequested: true);
+    await _storage.saveOptions(
+      manualPause: false, runRequested: true,
+      clearCloudSelection: selection == null,
+      cloudSelection: selection?.toMap(), cloudMessage: '',
+    );
     _paused = false;
     _waitingReason = null;
     await ForegroundNotifier.init();
     await ForegroundNotifier.start(
       title: 'Setting things up',
       text: 'Preparing to squeeze…',
-      callback: startCompressionTask,
+      callback: _cloud ? startCloudCompressionTask : startCompressionTask,
+      cloud: _cloud,
     );
     _running = await FlutterForegroundTask.isRunningService;
   }
@@ -159,8 +183,9 @@ class CompressionManager {
     _stopping = true;
     try {
       await _waitForStop('stop', timeout);
-      await _storage.saveOptions(manualPause: true, runRequested: false);
+      await _storage.saveOptions(manualPause: !_cloud, runRequested: false, clearCloudSelection: true);
       _paused = false;
+      _cloud = false;
     } finally {
       _stopping = false;
     }
