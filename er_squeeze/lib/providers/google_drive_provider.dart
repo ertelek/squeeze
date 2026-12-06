@@ -343,7 +343,7 @@ class GoogleDriveProvider implements CloudStorageProvider {
   }
 
   @override
-  Future<String> reserveOutputId() async {
+  Future<String> reserveOutputId({CloudVideo? source, String? outputFolderId}) async {
     final response = await _transport.request('GET', api('files/generateIds', {'count': '1', 'space': 'drive'}));
     _require(response);
     return (response.json['ids'] as List).single as String;

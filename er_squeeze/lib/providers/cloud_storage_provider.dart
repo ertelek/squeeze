@@ -15,6 +15,8 @@ class CloudVideo extends StorageVideo {
     this.sha256,
     this.md5,
     this.isSqueezed = false,
+    this.providerHash,
+    this.path,
   });
 
   final String parentId;
@@ -22,6 +24,8 @@ class CloudVideo extends StorageVideo {
   final String? sha256;
   final String? md5;
   final bool isSqueezed;
+  final String? providerHash;
+  final String? path;
 }
 
 class CloudQuota {
@@ -52,7 +56,7 @@ abstract interface class CloudStorageProvider {
   Future<CloudVideo?> video(String id);
   Future<CloudQuota> quota();
   Future<void> download(CloudVideo video, File destination, IsCancelled cancelled);
-  Future<String> reserveOutputId();
+  Future<String> reserveOutputId({CloudVideo? source, String? outputFolderId});
   Future<void> uploadCopy({
     required CloudVideo source,
     required String outputId,
@@ -62,4 +66,17 @@ abstract interface class CloudStorageProvider {
   });
   Future<bool> verifyCopy(String id, int bytes, String sha256, File? local);
   void close();
+}
+
+class CloudFolderContents {
+  const CloudFolderContents(this.folders, this.videos);
+  final List<StorageFolder> folders;
+  final List<CloudVideo> videos;
+}
+abstract interface class BrowsableCloudProvider implements CloudStorageProvider {
+  StorageFolder get root;
+  Future<CloudFolderContents> children(String folderId);
+}
+abstract interface class RevisionReplacementProvider implements CloudStorageProvider {
+  Future<void> replace({required CloudVideo source, required File file, required IsCancelled cancelled});
 }
