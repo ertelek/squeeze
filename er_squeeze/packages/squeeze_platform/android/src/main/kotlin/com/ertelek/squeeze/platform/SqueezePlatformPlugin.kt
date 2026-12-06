@@ -31,6 +31,44 @@ class SqueezePlatformPlugin : FlutterPlugin, ActivityAware {
         val messenger = binding.binaryMessenger
         driveAuth = GoogleDriveAuthorization(context, messenger)
 
+        channels += MethodChannel(messenger, "er_squeeze/cloud_schedule").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "schedule", "state" -> {
+                        val allowMobile = call.argument<Boolean>("allowMobileData") == true
+                        executor.execute {
+                            try {
+                                val data = if (call.method == "schedule") {
+                                    CloudWorkRuntime.schedule(context, allowMobile)
+                                    null
+                                } else CloudWorkRuntime.state(context)
+                                main.post { result.success(data) }
+                            } catch (_: Exception) {
+                                main.post { result.error("schedule", "Cloud work unavailable", null) }
+                            }
+                        }
+                    }
+                    "stop" -> {
+                        val channel = CloudWorkRuntime.channel
+                        if (channel != null) {
+                            channel.invokeMethod("pause", null)
+                            result.success(null)
+                        } else {
+                            executor.execute {
+                                try {
+                                    CloudWorkRuntime.cancelPending(context)
+                                    main.post { result.success(null) }
+                                } catch (_: Exception) {
+                                    main.post { result.error("schedule", "Could not stop cloud work", null) }
+                                }
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
         channels += MethodChannel(messenger, "er_squeeze/cloud_network").apply {
             setMethodCallHandler { call, result ->
                 val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

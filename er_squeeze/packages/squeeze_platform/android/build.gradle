@@ -23,4 +23,5 @@ android {
 
 dependencies {
     implementation 'com.google.android.gms:play-services-auth:21.6.0'
+    implementation 'androidx.work:work-runtime-ktx:2.10.1'
 }

@@ -7,7 +7,8 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../models/cloud_account.dart';
-import 'cloud_compression_task.dart';
+import 'cloud_schedule.dart';
+import 'cloud_network_gate.dart';
 import 'compression_task.dart';
 import 'foreground_notifier.dart';
 import 'local_replacement_service.dart';
@@ -51,12 +52,26 @@ class CompressionManager {
 
   Future<void> syncServiceState() async {
     if (!Platform.isAndroid || _starting != null || _stopping) return;
+    final scheduled = await CloudSchedule.state();
+    final options = await _storage.loadOptions();
+    if (scheduled['active'] == true) {
+      _running = true;
+      _cloud = true;
+      _paused = scheduled['paused'] == true;
+      _currentVideo = scheduled['currentVideo'] as String?;
+      final saved = options['cloudSelection'];
+      final wifiOnly = saved is Map && saved['allowMobileData'] != true;
+      _waitingReason = scheduled['running'] == true
+          ? scheduled['waitingReason'] as String?
+          : wifiOnly && !await CloudNetworkGate.hasWifi()
+              ? 'Waiting for Wi-Fi' : 'Waiting to start';
+      return;
+    }
     _running = await FlutterForegroundTask.isRunningService;
     if (_running) {
       _cloud = (await _storage.loadOptions())['cloudSelection'] is Map;
       FlutterForegroundTask.sendDataToTask('status');
     } else {
-      final options = await _storage.loadOptions();
       _paused = options['manualPause'] == true;
       _cloud = options['cloudSelection'] is Map;
       _waitingReason = null;
@@ -72,7 +87,8 @@ class CompressionManager {
       await future;
     } catch (_) {
       // Do not write to the journal if the service actually started.
-      if (Platform.isAndroid && !await FlutterForegroundTask.isRunningService) {
+      if (Platform.isAndroid && !await FlutterForegroundTask.isRunningService &&
+          (await CloudSchedule.state())['active'] != true) {
         await _storage.saveOptions(manualPause: true, runRequested: false);
         _paused = true;
       }
@@ -85,6 +101,11 @@ class CompressionManager {
   Future<void> _start({CloudSelection? cloud, required bool local}) async {
     if (!Platform.isAndroid) {
       _toast('Background compression is available on Android.');
+      return;
+    }
+    if ((await CloudSchedule.state())['active'] == true) {
+      _running = true;
+      _cloud = true;
       return;
     }
     if (await FlutterForegroundTask.isRunningService) {
@@ -122,14 +143,21 @@ class CompressionManager {
     );
     _paused = false;
     _waitingReason = null;
-    await ForegroundNotifier.init();
-    await ForegroundNotifier.start(
-      title: 'Setting things up',
-      text: 'Preparing to squeeze…',
-      callback: _cloud ? startCloudCompressionTask : startCompressionTask,
-      cloud: _cloud,
-    );
-    _running = await FlutterForegroundTask.isRunningService;
+    if (selection != null) {
+      await CloudSchedule.start(allowMobileData: selection.allowMobileData);
+      _running = (await CloudSchedule.state())['active'] == true;
+      if (!selection.allowMobileData && !await CloudNetworkGate.hasWifi()) {
+        _waitingReason = 'Waiting for Wi-Fi';
+      }
+    } else {
+      await ForegroundNotifier.init();
+      await ForegroundNotifier.start(
+        title: 'Setting things up',
+        text: 'Preparing to squeeze…',
+        callback: startCompressionTask,
+      );
+      _running = await FlutterForegroundTask.isRunningService;
+    }
   }
 
   Future<void> _waitForStop(String command, Duration timeout) async {
@@ -144,8 +172,12 @@ class CompressionManager {
     }
     if (!Platform.isAndroid) return;
     final watch = Stopwatch()..start();
-    while (await FlutterForegroundTask.isRunningService) {
-      FlutterForegroundTask.sendDataToTask(command);
+    while (true) {
+      final scheduled = (await CloudSchedule.state())['active'] == true;
+      final service = await FlutterForegroundTask.isRunningService;
+      if (!scheduled && !service) break;
+      if (scheduled) await CloudSchedule.stop();
+      if (service) FlutterForegroundTask.sendDataToTask(command);
       if (watch.elapsed >= timeout) {
         throw TimeoutException('Compression is finishing a safe operation', timeout);
       }
@@ -198,6 +230,10 @@ class CompressionManager {
     _clearing = true;
     var restart = false;
     try {
+      if (Platform.isAndroid && (await CloudSchedule.state())['active'] == true) {
+        _toast('Pause cloud compression before clearing phone files.');
+        return;
+      }
       final wasPaused = _paused;
       final wasRunning = Platform.isAndroid &&
           await FlutterForegroundTask.isRunningService;

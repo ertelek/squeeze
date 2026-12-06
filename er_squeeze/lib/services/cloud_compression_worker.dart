@@ -20,6 +20,10 @@ import 'video_job_repository.dart';
 import 'video_processor.dart';
 
 class CloudCompressionWorker {
+  CloudCompressionWorker({this.onState, this.onNotification, this.scheduled = false});
+  final void Function(Map<String, dynamic>)? onState;
+  final Future<void> Function(String, String)? onNotification;
+  final bool scheduled;
   final _storage = StorageService();
   final _guard = ResourceGuard();
   final _monitor = DeviceResourceMonitor();
@@ -39,7 +43,7 @@ class CloudCompressionWorker {
   int _failed = 0;
 
   void reportState() {
-    FlutterForegroundTask.sendDataToMain({
+    final state = <String, dynamic>{
       'paused': _paused,
       'waitingReason': _finishing ? null : _message,
       'cloud': true,
@@ -47,12 +51,18 @@ class CloudCompressionWorker {
       'completed': _completed,
       'skipped': _skipped,
       'failed': _failed,
-    });
+    };
+    if (onState != null) { onState!(state); }
+    else { FlutterForegroundTask.sendDataToMain(state); }
   }
 
   Future<void> _notify(String title, String text) async {
     reportState();
-    await ForegroundNotifier.update(title: title, text: text);
+    if (onNotification != null) {
+      await onNotification!(title, text);
+    } else {
+      await ForegroundNotifier.update(title: title, text: text);
+    }
   }
 
   Future<void> requestStop({required bool paused}) async {
@@ -84,6 +94,10 @@ class CloudCompressionWorker {
     var failed = false;
     try {
       final options = await _storage.loadOptions();
+      if (scheduled && (options['runRequested'] != true || options['manualPause'] == true)) {
+        _destroyed = true;
+        return;
+      }
       final raw = options['cloudSelection'];
       if (raw is! Map) throw const CloudTransferException('Choose videos to squeeze');
       final selection = CloudSelection.fromMap(Map<String, dynamic>.from(raw));
@@ -173,7 +187,7 @@ class CloudCompressionWorker {
             _message ?? '$_completed saved · $_skipped skipped',
           );
         } finally {
-          await ForegroundNotifier.stop();
+          if (!scheduled) await ForegroundNotifier.stop();
         }
       }
     }
