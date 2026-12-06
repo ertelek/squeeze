@@ -31,15 +31,25 @@ class CloudSelection {
     required this.account,
     required Iterable<String> fileIds,
     this.outputFolder,
-  }) : fileIds = List.unmodifiable(fileIds.where((id) => id.isNotEmpty).toSet());
+    this.allowMobileData = false,
+    this.replaceOriginal = false,
+    Map<String, String> selectedVersions = const {},
+  }) : selectedVersions = Map.unmodifiable(selectedVersions),
+       fileIds = List.unmodifiable(fileIds.where((id) => id.isNotEmpty).toSet());
 
   final CloudAccount account;
   final List<String> fileIds;
   final StorageFolder? outputFolder;
+  final bool allowMobileData;
+  final bool replaceOriginal;
+  final Map<String, String> selectedVersions;
 
   Map<String, dynamic> toMap() => {
         'account': account.toMap(),
         'fileIds': fileIds,
+        'allowMobileData': allowMobileData,
+        'replaceOriginal': replaceOriginal,
+        'selectedVersions': selectedVersions,
         if (outputFolder != null)
           'outputFolder': {'id': outputFolder!.id, 'name': outputFolder!.name},
       };
@@ -50,6 +60,9 @@ class CloudSelection {
       account: CloudAccount.fromMap(Map<String, dynamic>.from(map['account'] as Map)),
       // Old folder-only selections never become a permission to scan.
       fileIds: (map['fileIds'] as List? ?? []).whereType<String>(),
+      allowMobileData: map['allowMobileData'] == true,
+      replaceOriginal: map['replaceOriginal'] == true,
+      selectedVersions: Map<String, String>.from(map['selectedVersions'] as Map? ?? {}),
       outputFolder: folder is Map
           ? StorageFolder(id: folder['id'] as String, name: folder['name'] as String)
           : null,

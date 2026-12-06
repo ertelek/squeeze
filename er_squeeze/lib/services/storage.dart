@@ -88,6 +88,7 @@ class StorageService {
     Map<String, dynamic>? cloudSelection,
     bool clearCloudSelection = false,
     String? cloudMessage,
+    String? cloudNetworkPreference,
   }) =>
       _mutate((data) {
         final options = Map<String, dynamic>.from(data['options'] ?? {});
@@ -100,6 +101,7 @@ class StorageService {
         if (clearCloudSelection) options.remove('cloudSelection');
         if (cloudSelection != null) options['cloudSelection'] = cloudSelection;
         if (cloudMessage != null) options['cloudMessage'] = cloudMessage;
+        if (cloudNetworkPreference != null) options['cloudNetworkPreference'] = cloudNetworkPreference;
         data['options'] = options;
       });
 

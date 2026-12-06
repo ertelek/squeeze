@@ -18,6 +18,8 @@ dependencies:
   open_filex: ^4.7.0
   path: ^1.9.1
   crypto: ^3.0.6
+  flutter_appauth: ^9.0.1
+  flutter_secure_storage: ^9.2.4
   squeeze_platform:
     path: packages/squeeze_platform
   fluttertoast: ^9.0.0
