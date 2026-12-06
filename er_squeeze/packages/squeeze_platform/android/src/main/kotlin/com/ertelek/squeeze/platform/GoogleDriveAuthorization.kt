@@ -35,7 +35,7 @@ internal class GoogleDriveAuthorization(
                     result.error("reconnect", "Missing token", null)
                 } else {
                     Identity.getAuthorizationClient(context)
-                        .clearToken(ClearTokenRequest.Builder().setToken(token).build())
+                        .clearToken(ClearTokenRequest.builder().setToken(token).build())
                         .addOnSuccessListener { result.success(null) }
                         .addOnFailureListener { result.error("reconnect", "Could not renew authorization", null) }
                 }
