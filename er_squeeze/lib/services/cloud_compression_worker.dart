@@ -11,6 +11,7 @@ import '../models/video_job.dart';
 import '../providers/cloud_storage_provider.dart';
 import '../providers/cloud_provider_registry.dart';
 import 'file_integrity.dart';
+import 'cloud_network_gate.dart';
 import 'foreground_notifier.dart';
 import 'google_drive_auth.dart';
 import 'resource_guard.dart';
@@ -32,6 +33,7 @@ class CloudCompressionWorker {
   String _providerName = 'Cloud storage';
   int? _session;
   CloudStorageProvider? _provider;
+  CloudNetworkGate? _network;
   int _completed = 0;
   int _skipped = 0;
   int _failed = 0;
@@ -70,6 +72,7 @@ class CloudCompressionWorker {
     if (id != null) {
       try { await FFmpegKit.cancel(id); } catch (_) {}
     }
+    await _network?.release();
   }
 
   void _checkCancelled() {
@@ -89,6 +92,17 @@ class CloudCompressionWorker {
       }
       final account = selection.account;
       _providerName = CloudProviderRegistry.name(account.source.provider);
+      final network = CloudNetworkGate(
+        allowMobileData: selection.allowMobileData,
+        cancelled: () => _cancelled,
+        onWaiting: (waiting) async {
+          _message = waiting ? 'Waiting for Wi-Fi' : null;
+          await _notify('Squeezing $_providerName', _message ?? 'Getting ready');
+        },
+      );
+      _network = network;
+      CloudNetworkGate.active = network;
+      await network.wait();
       final provider = await CloudProviderRegistry.connect(account);
       _provider = provider;
       _checkCancelled();
@@ -100,14 +114,26 @@ class CloudCompressionWorker {
       for (final id in selection.fileIds) {
         _checkCancelled();
         _message = null;
-        final video = await provider.selectedVideo(id);
-        if (video == null) {
-          _skipped++;
-          continue;
+        while (true) {
+          await network.wait();
+          try {
+            final video = await provider.selectedVideo(id);
+            if (video == null ||
+                (selection.selectedVersions.isNotEmpty &&
+                    selection.selectedVersions[id] != video.revision)) {
+              _skipped++;
+              break;
+            }
+            _current = video.name;
+            await _notify('Squeezing $_providerName', video.name);
+            await _process(provider, repository, video, scratch, selection.outputFolder?.id);
+            break;
+          } catch (_) {
+            _checkCancelled();
+            if (await network.ready()) rethrow;
+            await network.wait();
+          }
         }
-        _current = video.name;
-        await _notify('Squeezing $_providerName', video.name);
-        await _process(provider, repository, video, scratch, selection.outputFolder?.id);
       }
       _current = null;
       _message = '$_completed copies verified · $_skipped skipped'
@@ -126,6 +152,7 @@ class CloudCompressionWorker {
     } finally {
       _finishing = true;
       _provider?.close();
+      await _network?.release();
       if (scratch != null) {
         try { await scratch.delete(recursive: true); } catch (_) {}
       }

@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 
 import '../models/cloud_account.dart';
 import '../services/google_drive_auth.dart';
+import '../services/cloud_network_gate.dart';
 import 'cloud_storage_provider.dart';
 import 'storage_provider.dart';
 
@@ -50,8 +51,10 @@ class DriveTransport {
 
   Future<HttpClientRequest> _open(String method, Uri uri, String token) async {
     if (!trusted(uri)) throw const CloudTransferException('Untrusted Drive endpoint');
+    await CloudNetworkGate.beforeRequest();
     final request = await _client.openUrl(method, uri).timeout(timeout);
     request.followRedirects = false;
+    request.persistentConnection = false;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     return request;
   }

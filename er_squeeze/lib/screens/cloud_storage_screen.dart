@@ -12,6 +12,7 @@ import '../providers/cloud_storage_provider.dart';
 import '../providers/google_drive_provider.dart';
 import '../providers/storage_provider.dart';
 import '../services/compression_manager.dart';
+import '../services/cloud_network_gate.dart';
 import '../services/google_drive_auth.dart';
 import '../services/storage.dart';
 import '../services/video_job_repository.dart';
@@ -33,6 +34,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
   String? _message;
   bool _busy = false;
   bool _loading = true;
+  String _networkPreference = 'ask';
   String? _error;
 
   @override
@@ -54,6 +56,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       if (!mounted) return;
       setState(() {
         _accounts = accounts;
+        _networkPreference = options['cloudNetworkPreference'] as String? ?? 'ask';
         _selection = selection is Map
             ? CloudSelection.fromMap(Map<String, dynamic>.from(selection)) : null;
         _message = options['cloudMessage'] as String?;
@@ -110,7 +113,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Disconnect this account?'),
-        content: const Text('Your Drive files stay as they are. Squeeze will remove its access and local processing history for this account.'),
+        content: const Text('Your files will stay as they are.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Disconnect')),
@@ -144,24 +147,44 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
   Future<void> _browse(CloudAccount account) => _action(() async {
     final ids = await GoogleDriveProvider.pickVideos(account);
     if (ids.isEmpty || !mounted) return;
-    StorageFolder? destination;
-    CloudQuota? quota;
+    final videos = <CloudVideo>[];
+    final provider = await GoogleDriveProvider.connect(account: account);
     try {
-      final provider = await GoogleDriveProvider.connect(account: account);
-      try {
-        quota = await provider.quota();
-      } finally {
-        provider.close();
+      for (final id in ids) {
+        final video = await provider.selectedVideo(id);
+        if (video != null) videos.add(video);
       }
-    } catch (_) {
-      // Quota is informational; selection is still usable if unavailable.
+    } finally {
+      provider.close();
     }
     if (!mounted) return;
+    if (videos.isEmpty) throw const CloudTransferException('No supported videos selected.');
+    final download = videos.fold<int>(0, (total, video) => total + video.originalBytes);
+    final wifi = await CloudNetworkGate.hasWifi();
+    if (!mounted) return;
+    final allowMobile = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Squeeze ${videos.length} videos?'),
+        content: Text('Download: ${_size(download)}\n'
+          'Upload: less than ${_size(download)} (before retries)\n\n'
+          'Originals will be kept.'
+          '${!wifi ? '\nWi-Fi is not available.' : ''}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          if (_networkPreference != 'wifi' && (!wifi || _networkPreference == 'any'))
+            TextButton(onPressed: () => Navigator.pop(context, true),
+              child: Text(wifi ? 'Start (any network)' : 'Use mobile data')),
+          FilledButton(onPressed: () => Navigator.pop(context, false),
+            child: Text(wifi ? 'Start on Wi-Fi' : 'Wait for Wi-Fi')),
+        ],
+      ),
+    );
+    if (allowMobile == null || !mounted) return;
     final chooseFolder = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Where to save compressed videos?'),
-        content: const Text('Save to My Drive or choose a destination folder.'),
+        title: const Text('Save compressed copies to'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('My Drive')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Choose folder')),
@@ -169,29 +192,16 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       ),
     );
     if (chooseFolder == null || !mounted) return;
+    StorageFolder? destination;
     if (chooseFolder) {
       destination = await GoogleDriveProvider.pickOutputFolder(account);
       if (destination == null || !mounted) return;
     }
-    final approved = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Squeeze ${ids.length} selected videos?'),
-        content: Text(
-          'Selected videos you own will be compressed on your phone. '
-          'Smaller verified copies will be saved in ${destination?.name ?? 'My Drive'}. '
-          'Originals are kept. Copies need additional Google storage until you remove the originals and empty the relevant Drive trash items. '
-          'Downloads and uploads may use mobile data.'
-          '${quota?.limit == null ? '' : '\n\nDrive storage: ${_size(quota!.used)} used of ${_size(quota!.limit!)}.'}',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Start')),
-        ],
-      ),
-    );
-    if (approved != true || !mounted) return;
-    await _manager.start(cloud: CloudSelection(account: account, fileIds: ids, outputFolder: destination));
+    await _manager.start(cloud: CloudSelection(
+      account: account, fileIds: videos.map((v) => v.id),
+      selectedVersions: {for (final v in videos) v.id: v.revision!},
+      outputFolder: destination, allowMobileData: allowMobile,
+    ));
     if (mounted && _manager.isRunning) {
       Navigator.pop(context);
       widget.onStarted?.call();
@@ -224,9 +234,24 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
       body: _loading ? const Center(child: CircularProgressIndicator()) : ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Running low on Google storage? Compress your Drive videos to make room for more emails, photos and files.'),
-          const SizedBox(height: 8),
-          const Text('Squeeze can access selected files and the copies it creates.'),
+          const Text('Make room for more emails, photos and files.'),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.wifi),
+            title: const Text('Cloud data usage'),
+            trailing: DropdownButton<String>(
+              value: _networkPreference,
+              onChanged: locked ? null : (value) {
+                if (value != null) unawaited(_action(() =>
+                  _storage.saveOptions(cloudNetworkPreference: value)));
+              },
+              items: const [
+                DropdownMenuItem(value: 'wifi', child: Text('Wi-Fi only')),
+                DropdownMenuItem(value: 'ask', child: Text('Ask first')),
+                DropdownMenuItem(value: 'any', child: Text('Any network')),
+              ],
+            ),
+          ),
           const SizedBox(height: 12),
           if (_busy) const LinearProgressIndicator(),
           if (_error != null) Padding(
@@ -241,7 +266,7 @@ class _CloudStorageScreenState extends State<CloudStorageScreen> {
             const Card(child: ListTile(
               leading: Icon(Icons.info_outline),
               title: Text('Make the space available'),
-              subtitle: Text('Open and check your compressed copies first. To reclaim Google storage, remove only the originals you no longer need in Drive and permanently delete those items from Drive trash. Squeeze does not delete cloud originals.'),
+              subtitle: Text('Check your copies, then remove unwanted originals in Drive to free space.'),
             )),
           for (final account in _accounts) ...[
             Card(

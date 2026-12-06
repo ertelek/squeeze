@@ -3,6 +3,8 @@ package com.ertelek.squeeze.platform
 import android.app.ActivityManager
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -28,6 +30,36 @@ class SqueezePlatformPlugin : FlutterPlugin, ActivityAware {
         val context = binding.applicationContext
         val messenger = binding.binaryMessenger
         driveAuth = GoogleDriveAuthorization(context, messenger)
+
+        channels += MethodChannel(messenger, "er_squeeze/cloud_network").apply {
+            setMethodCallHandler { call, result ->
+                val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                try {
+                    when (call.method) {
+                        "hasWifi", "bindWifi" -> {
+                            val network = manager.activeNetwork
+                            val caps = network?.let { manager.getNetworkCapabilities(it) }
+                            val suitable = network != null && caps != null &&
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                            // Retain a dead binding while waiting; new sockets must not
+                            // silently fall back to mobile data.
+                            result.success(suitable && (call.method == "hasWifi" ||
+                                manager.bindProcessToNetwork(network)))
+                        }
+                        "releaseWifi" -> {
+                            manager.bindProcessToNetwork(null)
+                            result.success(null)
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (_: Exception) {
+                    result.error("network", "Network unavailable", null)
+                }
+            }
+        }
 
         channels += MethodChannel(messenger, "er_squeeze/device_resources").apply {
             setMethodCallHandler { call, result ->
