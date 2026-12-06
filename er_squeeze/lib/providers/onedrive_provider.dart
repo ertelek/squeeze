@@ -12,7 +12,7 @@ import 'cloud_http.dart';
 import 'cloud_storage_provider.dart';
 import 'storage_provider.dart';
 
-class OneDriveProvider implements BrowsableCloudProvider {
+class OneDriveProvider implements BrowsableCloudProvider, VersionedCleanupProvider {
   OneDriveProvider(this.account, this._http);
   static const providerId = 'onedrive';
   static const config = CloudOAuthConfig.oneDrive;
@@ -21,7 +21,7 @@ class OneDriveProvider implements BrowsableCloudProvider {
   final CloudHttp _http;
   static const _host = 'graph.microsoft.com';
   static const _prefix = '/v1.0/me/drive';
-  static const _fields = 'id,name,size,createdDateTime,eTag,parentReference,file,folder,remoteItem,deleted';
+  static const _fields = 'id,name,size,createdDateTime,eTag,parentReference,file,folder,remoteItem,deleted,webUrl';
   static const _chunk = 320 * 1024 * 10;
   @override
   StorageFolder get root => const StorageFolder(id: 'root', name: 'OneDrive');
@@ -254,6 +254,24 @@ class OneDriveProvider implements BrowsableCloudProvider {
     return local != null && await FileIntegrity.matches(local, bytes, sha256) &&
         await _matchesHash(local, hash);
   }
+  @override
+  Future<Uri?> reviewUrl(String id) async {
+    final data = await _metadata(id);
+    final uri = Uri.tryParse(data?['webUrl'] as String? ?? '');
+    return uri != null && CloudHttp.safeHttps(uri) ? uri : null;
+  }
+
+  @override
+  Future<void> trashOriginal(String id, String revision) async {
+    final source = await selectedVideo(id);
+    if (source == null || source.revision != revision) {
+      throw const CloudTransferException('Original video changed');
+    }
+    final result = await _http.request('DELETE', _resource(_itemPath(id)),
+      headers: {'If-Match': revision});
+    if (result.status != 204) CloudHttp.require(result);
+  }
+
   @override
   void close() => _http.close();
 }

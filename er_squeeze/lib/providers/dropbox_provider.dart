@@ -11,7 +11,7 @@ import 'cloud_http.dart';
 import 'cloud_storage_provider.dart';
 import 'storage_provider.dart';
 
-class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProvider {
+class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProvider, VersionedCleanupProvider {
   DropboxProvider(this.account, this._http);
   static const providerId = 'dropbox';
   static const config = CloudOAuthConfig.dropbox;
@@ -61,6 +61,7 @@ class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProv
   static const _extensions = {'mp4','mov','mkv','avi','webm','3gp','3g2','mpeg','mpg','m4v','wmv','mts','m2ts','flv'};
   CloudVideo? _parse(Map<String, dynamic> data) {
     if (data['.tag'] != 'file' && data['.tag'] != null) return null;
+    if (data['sharing_info'] != null) return null;
     final name = data['name'] as String?;
     final id = data['id'] as String?;
     final revision = data['rev'] as String?;
@@ -203,6 +204,25 @@ class DropboxProvider implements BrowsableCloudProvider, RevisionReplacementProv
         !await FileIntegrity.matches(local, bytes, sha256)) return false;
     return data['content_hash'] == await CloudHashes.dropbox(local);
   }
+  @override
+  Future<Uri?> reviewUrl(String id) async {
+    final metadata = await _metadata(id);
+    final path = metadata?['path_display'] as String?;
+    if (path == null) return null;
+    return Uri.https('www.dropbox.com', '/home' +
+        (p.posix.dirname(path) == '/' ? '' : p.posix.dirname(path)),
+        {'preview': p.posix.basename(path)});
+  }
+
+  @override
+  Future<void> trashOriginal(String id, String revision) async {
+    final source = await selectedVideo(id);
+    if (source == null || source.revision != revision) {
+      throw const CloudTransferException('Original video changed');
+    }
+    await _rpc(_http, 'files/delete_v2', {'path': id, 'parent_rev': revision});
+  }
+
   @override
   void close() => _http.close();
 }

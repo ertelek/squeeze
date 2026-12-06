@@ -117,6 +117,11 @@ class CloudCompressionWorker {
         while (true) {
           await network.wait();
           try {
+            final expected = selection.selectedVersions[id];
+            if (expected != null && await _recoverReplacement(provider, repository, id, expected)) {
+              _completed++;
+              break;
+            }
             final video = await provider.selectedVideo(id);
             if (video == null ||
                 (selection.selectedVersions.isNotEmpty &&
@@ -126,7 +131,7 @@ class CloudCompressionWorker {
             }
             _current = video.name;
             await _notify('Squeezing $_providerName', video.name);
-            await _process(provider, repository, video, scratch, selection.outputFolder?.id);
+            await _process(provider, repository, video, scratch, selection.outputFolder?.id, selection.replaceOriginal);
             break;
           } catch (_) {
             _checkCancelled();
@@ -136,7 +141,7 @@ class CloudCompressionWorker {
         }
       }
       _current = null;
-      _message = '$_completed copies verified · $_skipped skipped'
+      _message = '$_completed saved · $_skipped skipped'
           '${_failed == 0 ? '' : ' · $_failed failed'}';
     } on CloudAuthorizationRequired {
       failed = true;
@@ -165,7 +170,7 @@ class CloudCompressionWorker {
           );
           await _notify(
             failed ? '$_providerName needs attention' : _cancelled ? 'Compression paused' : '$_providerName finished',
-            _message ?? '$_completed copies saved · $_skipped skipped',
+            _message ?? '$_completed saved · $_skipped skipped',
           );
         } finally {
           await ForegroundNotifier.stop();
@@ -188,12 +193,37 @@ class CloudCompressionWorker {
     }
   }
 
+  Future<bool> _recoverReplacement(CloudStorageProvider provider,
+      VideoJobRepository repository, String id, String revision) async {
+    final job = await repository.find(VideoJobKey(source: provider.account.source,
+      videoId: id, revision: revision));
+    if (job == null || job.remoteOutputId != id) return false;
+    if (job.stage == VideoJobStage.completed) return true;
+    final bytes = job.compressedBytes;
+    final digest = job.outputSha256;
+    final path = job.stagedOutputPath;
+    if (bytes == null || digest == null || path == null) {
+      throw const CloudTransferException('A replacement needs review');
+    }
+    final output = File(path);
+    if (await provider.verifyCopy(id, bytes, digest, output)) {
+      await _complete(provider, repository, job, id, bytes, digest, output, true);
+      return true;
+    }
+    final current = await provider.video(id);
+    if (current?.revision != revision) {
+      throw const CloudTransferException('A changed video needs review');
+    }
+    return false;
+  }
+
   Future<void> _process(
     CloudStorageProvider provider,
     VideoJobRepository repository,
     CloudVideo source,
     Directory scratch,
     String? outputFolderId,
+    bool replaceOriginal,
   ) async {
     final revision = source.revision;
     if (revision == null || revision.isEmpty) return;
@@ -201,20 +231,22 @@ class CloudCompressionWorker {
     final initial = VideoJob(key: key, name: source.name, originalBytes: source.originalBytes);
     await repository.enqueue(initial);
     var job = (await repository.find(key)) ?? initial;
+    if (job.stage == VideoJobStage.completed || job.stage == VideoJobStage.skipped) {
+      _skipped++;
+      return;
+    }
+    final replace = replaceOriginal && provider is RevisionReplacementProvider;
+    // Keep an interrupted operation's original destination and mode.
     final savedId = job.remoteOutputId;
     final savedBytes = job.compressedBytes;
     final savedDigest = job.outputSha256;
     final savedPath = job.stagedOutputPath;
     File? output = savedPath == null ? null : File(savedPath);
     // Reconcile an ambiguous upload before starting another mutation.
-    if (savedId != null && savedId != source.id &&
-        savedBytes != null && savedDigest != null) {
+    if (savedId != null && savedBytes != null && savedDigest != null) {
       if (await provider.verifyCopy(savedId, savedBytes, savedDigest, output)) {
-        await repository.saveCheckpoint(job.checkpoint(
-          VideoJobStage.completed,
-          compressedBytes: savedBytes, outputSha256: savedDigest, remoteOutputId: savedId,
-        ));
-        if (output != null) await _processor.discardTemp(output);
+        await _complete(provider, repository, job, savedId, savedBytes, savedDigest,
+            output, savedId == source.id);
         _completed++;
         return;
       }
@@ -226,18 +258,20 @@ class CloudCompressionWorker {
       }
       // Check for an existing unverified output before reissuing any upload,
       // including when a previously staged file is still available.
-      if (await provider.video(savedId) != null) {
+      if (savedId != source.id && await provider.video(savedId) != null) {
         throw const CloudTransferException('An existing compressed copy needs review');
+      }
+      if (savedId == source.id && provider is! RevisionReplacementProvider) {
+        throw const CloudTransferException('This replacement needs review');
       }
       if (output != null && await FileIntegrity.matches(output, savedBytes, savedDigest)) {
         await _upload(provider, repository, source, job, output, savedId, savedBytes, savedDigest, outputFolderId);
         _completed++;
         return;
       }
-    }
-    if (job.stage == VideoJobStage.skipped) {
-      _skipped++;
-      return;
+      if (savedId == source.id) {
+        throw const CloudTransferException('The staged replacement is missing. Review the original.');
+      }
     }
     await _waitForResources(source.originalBytes * 2);
     final extension = p.extension(source.name).toLowerCase();
@@ -320,7 +354,8 @@ class CloudCompressionWorker {
       final digest = await FileIntegrity.digest(compressed);
       String outputId;
       try {
-        outputId = savedId ?? await provider.reserveOutputId();
+        outputId = savedId ?? (replace ? source.id :
+            await provider.reserveOutputId(source: source, outputFolderId: outputFolderId));
       } catch (_) {
         await _processor.discardTemp(compressed);
         rethrow;
@@ -353,8 +388,16 @@ class CloudCompressionWorker {
     );
     await repository.saveCheckpoint(staged);
     _checkCancelled();
-    await _notify('Saving compressed copy', source.name);
-    await provider.uploadCopy(source: source, outputId: id, file: output, cancelled: () => _cancelled, outputFolderId: outputFolderId);
+    final replacing = id == source.id;
+    await _notify(replacing ? 'Replacing video' : 'Saving compressed copy', source.name);
+    if (replacing) {
+      if (provider is! RevisionReplacementProvider) {
+        throw const CloudTransferException('Safe replacement is not available');
+      }
+      await provider.replace(source: source, file: output, cancelled: () => _cancelled);
+    } else {
+      await provider.uploadCopy(source: source, outputId: id, file: output, cancelled: () => _cancelled, outputFolderId: outputFolderId);
+    }
     await repository.saveCheckpoint(staged.checkpoint(
       VideoJobStage.verifying,
       compressedBytes: bytes, stagedOutputPath: output.path, remoteOutputId: id, outputSha256: digest,
@@ -362,10 +405,29 @@ class CloudCompressionWorker {
     if (!await provider.verifyCopy(id, bytes, digest, output)) {
       throw const CloudTransferException('Compressed copy could not be verified');
     }
-    await repository.saveCheckpoint(staged.checkpoint(
+    await _complete(provider, repository, staged, id, bytes, digest, output, replacing);
+  }
+
+  Future<void> _complete(CloudStorageProvider provider, VideoJobRepository repository,
+      VideoJob job, String id, int bytes, String digest, File? output, bool replaced) async {
+    final verified = await provider.video(id);
+    if (verified == null || verified.originalBytes != bytes || verified.revision == null) {
+      throw const CloudTransferException('Saved video needs review');
+    }
+    // Confirm against the same content again before persisting its identity.
+    if (!await provider.verifyCopy(id, bytes, digest, output)) {
+      throw const CloudTransferException('Saved video needs review');
+    }
+    final current = await provider.video(id);
+    if (current?.id != verified.id || current?.revision != verified.revision) {
+      throw const CloudTransferException('Saved video changed');
+    }
+    await repository.saveCheckpoint(job.checkpoint(
       VideoJobStage.completed,
       compressedBytes: bytes, remoteOutputId: id, outputSha256: digest,
+      originalRemoved: replaced,
+      verifiedOutputFileId: verified.id, verifiedOutputRevision: verified.revision,
     ));
-    await _processor.discardTemp(output);
+    if (output != null) await _processor.discardTemp(output);
   }
 }

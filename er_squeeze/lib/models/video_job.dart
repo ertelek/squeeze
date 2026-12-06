@@ -72,6 +72,8 @@ class VideoJob {
     this.remoteOutputId,
     this.outputSha256,
     this.originalRemoved = false,
+    this.verifiedOutputFileId,
+    this.verifiedOutputRevision,
   }) {
     if (originalBytes < 0 ||
         (compressedBytes != null && compressedBytes! < 0) ||
@@ -92,6 +94,8 @@ class VideoJob {
   final String? remoteOutputId;
   final String? outputSha256;
   final bool originalRemoved;
+  final String? verifiedOutputFileId;
+  final String? verifiedOutputRevision;
 
   VideoJob checkpoint(
     VideoJobStage next, {
@@ -100,6 +104,8 @@ class VideoJob {
     String? remoteOutputId,
     String? outputSha256,
     bool originalRemoved = false,
+    String? verifiedOutputFileId,
+    String? verifiedOutputRevision,
     bool newAttempt = false,
   }) =>
       VideoJob(
@@ -113,6 +119,8 @@ class VideoJob {
         remoteOutputId: remoteOutputId,
         outputSha256: outputSha256,
         originalRemoved: originalRemoved,
+        verifiedOutputFileId: verifiedOutputFileId,
+        verifiedOutputRevision: verifiedOutputRevision,
       );
 
   Map<String, dynamic> toMap() => {
@@ -126,6 +134,8 @@ class VideoJob {
         'remoteOutputId': remoteOutputId,
         'outputSha256': outputSha256,
         'originalRemoved': originalRemoved,
+        'verifiedOutputFileId': verifiedOutputFileId,
+        'verifiedOutputRevision': verifiedOutputRevision,
       };
 
   factory VideoJob.fromMap(Map<String, dynamic> map) => VideoJob(
@@ -141,5 +151,7 @@ class VideoJob {
         remoteOutputId: map['remoteOutputId'] as String?,
         outputSha256: map['outputSha256'] as String?,
         originalRemoved: map['originalRemoved'] == true,
+        verifiedOutputFileId: map['verifiedOutputFileId'] as String?,
+        verifiedOutputRevision: map['verifiedOutputRevision'] as String?,
       );
 }

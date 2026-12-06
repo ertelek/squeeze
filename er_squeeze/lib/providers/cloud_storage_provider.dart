@@ -76,7 +76,13 @@ class CloudFolderContents {
 abstract interface class BrowsableCloudProvider implements CloudStorageProvider {
   StorageFolder get root;
   Future<CloudFolderContents> children(String folderId);
+  Future<Uri?> reviewUrl(String id);
 }
 abstract interface class RevisionReplacementProvider implements CloudStorageProvider {
   Future<void> replace({required CloudVideo source, required File file, required IsCancelled cancelled});
+}
+
+abstract interface class VersionedCleanupProvider implements CloudStorageProvider {
+  /// Only recoverable removal with a server-enforced version precondition.
+  Future<void> trashOriginal(String id, String revision);
 }
